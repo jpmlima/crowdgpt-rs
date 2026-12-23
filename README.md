@@ -23,12 +23,14 @@ Every change to `main` is built by GitHub Actions and published on the
 [rs-latest](https://github.com/jpmlima/crowdgpt-rs/releases/tag/rs-latest)
 prerelease. `crowdgpt-rs-linux-x86_64` is for Linux with an NVIDIA or AMD card
 (glibc 2.35 or newer) and `crowdgpt-rs-macos-aarch64` for Macs with Apple
-silicon.
+silicon. Each one is published as soon as its build finishes, so the two can
+come from different commits. Next to each binary, `.sha256` holds its SHA-256
+sum and `.commit` names the commit it was built from.
 
 ```bash
 base=https://github.com/jpmlima/crowdgpt-rs/releases/download/rs-latest
-curl -LO "$base/crowdgpt-rs-linux-x86_64" -LO "$base/crowdgpt-rs-SHA256SUMS.txt"
-sha256sum --ignore-missing -c crowdgpt-rs-SHA256SUMS.txt
+curl -LO "$base/crowdgpt-rs-linux-x86_64" -LO "$base/crowdgpt-rs-linux-x86_64.sha256"
+sha256sum -c crowdgpt-rs-linux-x86_64.sha256
 install -m 755 crowdgpt-rs-linux-x86_64 ~/.local/bin/crowdgpt-rs
 ```
 

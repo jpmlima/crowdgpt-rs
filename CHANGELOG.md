@@ -14,13 +14,16 @@ Add a line under **Unreleased** with each pull request.
 
 - **Binaries on the rs-latest release**
   ([#22](https://github.com/jpmlima/crowdgpt-rs/pull/22),
-  [#23](https://github.com/jpmlima/crowdgpt-rs/pull/23)).
+  [#23](https://github.com/jpmlima/crowdgpt-rs/pull/23),
+  [#24](https://github.com/jpmlima/crowdgpt-rs/pull/24)).
   Each change to the code on `main` builds `crowdgpt-rs-linux-x86_64` and
-  `crowdgpt-rs-macos-aarch64` on GitHub Actions and publishes them on the
+  `crowdgpt-rs-macos-aarch64` on GitHub Actions and publishes each one on the
   [rs-latest](https://github.com/jpmlima/crowdgpt-rs/releases/tag/rs-latest)
-  prerelease with `crowdgpt-rs-SHA256SUMS.txt`. The tag moves to the commit
-  they were built from. Linux runs the tests first, and the build fails if the
-  binary links a GPU library.
+  prerelease as soon as its build finishes, so a Mac build waiting for a runner
+  doesn't hold back the Linux one. Next to each binary, `.sha256` holds its sum
+  and `.commit` the commit it was built from. A binary older than the one
+  already there is skipped, and the tag only moves forward. Linux runs the
+  tests first, and the build fails if the binary links a GPU library.
 
 - **Uses the CrowdGPT venv's CUDA libraries without `run.sh`**
   ([#22](https://github.com/jpmlima/crowdgpt-rs/pull/22)).

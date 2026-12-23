@@ -1,9 +1,10 @@
 name: Release
 
-# Builds the binaries whenever the code on main changes and publishes them on the
-# rs-latest prerelease with their SHA-256 sums. The tag moves to the commit they were
-# built from, so the release always points at its own source. Run it by hand from the
-# Actions tab to publish again without a code change.
+# Builds the binaries whenever the code on main changes and publishes each one on the
+# rs-latest prerelease as soon as it is built, so a Mac build that waits for a runner
+# doesn't hold back the Linux one. Each binary comes with its SHA-256 sum and the commit it
+# was built from, and the tag points at the newest of those commits. Run it by hand from
+# the Actions tab to publish again without a code change.
 
 on:
   push:
@@ -19,27 +20,15 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: rs-latest
-  cancel-in-progress: false
-
 env:
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.100.1"
 
 jobs:
-  build:
-    name: ${{ matrix.asset }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          # 22.04 keeps the glibc floor at 2.35, so the binary runs on older distributions too.
-          - os: ubuntu-22.04
-            asset: crowdgpt-rs-linux-x86_64
-          - os: macos-latest
-            asset: crowdgpt-rs-macos-aarch64
+  linux:
+    name: Build crowdgpt-rs-linux-x86_64
+    # 22.04 keeps the glibc floor at 2.35, so the binary runs on older distributions too.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,49 +38,105 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
       - name: Test
-        if: runner.os == 'Linux'
         run: cargo test --release --locked
       - name: Build
         run: cargo build --release --locked
       - name: Check the binary
         run: |
           bin=target/release/crowdgpt-rs
+          [ "$(uname -m)" = x86_64 ]
           "$bin" --help > /dev/null
-          if [ "$RUNNER_OS" = Linux ]; then
-            # CUDA and ROCm are opened at run time, so a machine without them can still start it.
-            readelf -d "$bin" | grep NEEDED
-            if readelf -d "$bin" | grep NEEDED | grep -E -i 'cuda|nvrtc|cublas|hip|rocm'; then
-              echo "the binary links a GPU library at build time" >&2
-              exit 1
-            fi
+          # CUDA and ROCm are opened at run time, so a machine without them can still start it.
+          readelf -d "$bin" | grep NEEDED
+          if readelf -d "$bin" | grep NEEDED | grep -E -i 'cuda|nvrtc|cublas|hip|rocm'; then
+            echo "the binary links a GPU library at build time" >&2
+            exit 1
           fi
           mkdir -p dist
-          cp "$bin" "dist/${{ matrix.asset }}"
+          cp "$bin" dist/crowdgpt-rs-linux-x86_64
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          name: crowdgpt-rs-linux-x86_64
+          path: dist/crowdgpt-rs-linux-x86_64
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    name: Publish to rs-latest
-    needs: build
-    if: github.repository == 'jpmlima/crowdgpt-rs' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  macos:
+    name: Build crowdgpt-rs-macos-aarch64
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Build
+        run: cargo build --release --locked
+      - name: Check the binary
+        run: |
+          bin=target/release/crowdgpt-rs
+          [ "$(uname -m)" = arm64 ]
+          "$bin" --help > /dev/null
+          mkdir -p dist
+          cp "$bin" dist/crowdgpt-rs-macos-aarch64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crowdgpt-rs-macos-aarch64
+          path: dist/crowdgpt-rs-macos-aarch64
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-linux:
+    name: Publish crowdgpt-rs-linux-x86_64
+    needs: linux
+    if: github.repository == 'jpmlima/crowdgpt-rs' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One publish of each binary at a time. A newer run waiting here replaces an older one.
+    concurrency:
+      group: rs-latest-linux
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: crowdgpt-rs-*
-          path: artifacts
+          name: crowdgpt-rs-linux-x86_64
+          path: dist
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
-        run: bash scripts/publish-rs-latest.sh artifacts
+        run: bash scripts/publish-rs-latest.sh crowdgpt-rs-linux-x86_64 dist/crowdgpt-rs-linux-x86_64
+
+  publish-macos:
+    name: Publish crowdgpt-rs-macos-aarch64
+    needs: macos
+    if: github.repository == 'jpmlima/crowdgpt-rs' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: rs-latest-macos
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: crowdgpt-rs-macos-aarch64
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: bash scripts/publish-rs-latest.sh crowdgpt-rs-macos-aarch64 dist/crowdgpt-rs-macos-aarch64
