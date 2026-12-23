@@ -12,6 +12,24 @@ Add a line under **Unreleased** with each pull request.
 
 ### Added
 
+- **Binaries on the rs-latest release**
+  ([#22](https://github.com/jpmlima/crowdgpt-rs/pull/22)).
+  Each change to the code on `main` builds `crowdgpt-rs-linux-x86_64` and
+  `crowdgpt-rs-macos-aarch64` on GitHub Actions and publishes them on the
+  [rs-latest](https://github.com/jpmlima/crowdgpt-rs/releases/tag/rs-latest)
+  prerelease with `crowdgpt-rs-SHA256SUMS.txt`. The tag moves to the commit
+  they were built from. Linux runs the tests first, and the build fails if the
+  binary links a GPU library.
+
+- **Uses the CrowdGPT venv's CUDA libraries without `run.sh`**
+  ([#22](https://github.com/jpmlima/crowdgpt-rs/pull/22)).
+  On Linux, when the CrowdGPT Python venv has the CUDA 12 NVRTC and cuBLAS,
+  the program links them into `~/.cache/crowdgpt-rs/libshim` and starts
+  itself again with them first on the loader's path, as `run.sh` does. A
+  system CUDA 13 found first no longer stops Pascal cards, and a machine
+  without a CUDA toolkit runs the downloaded binary as it is.
+  `CROWDGPT_RS_CUDA_LIBS=0` keeps the loader's own search.
+
 - **Requests name the program**
   ([#21](https://github.com/jpmlima/crowdgpt-rs/pull/21)).
   Every request to the coordinator carries

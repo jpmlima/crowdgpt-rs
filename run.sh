@@ -62,4 +62,6 @@ fi
 if [ -n "$DIRS" ]; then
   export LD_LIBRARY_PATH="${DIRS#:}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
+# The binary would otherwise link the venv libraries itself and start again.
+export CROWDGPT_RS_CUDA_LIBS="${CROWDGPT_RS_CUDA_LIBS:-run.sh}"
 exec "$BIN" "$@"

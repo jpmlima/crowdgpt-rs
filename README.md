@@ -17,6 +17,25 @@ The binary has two modes:
 [CHANGELOG.md](./CHANGELOG.md) lists what has changed, with the speed-ups
 each change measured.
 
+## Download
+
+Every change to `main` is built by GitHub Actions and published on the
+[rs-latest](https://github.com/jpmlima/crowdgpt-rs/releases/tag/rs-latest)
+prerelease. `crowdgpt-rs-linux-x86_64` is for Linux with an NVIDIA or AMD card
+(glibc 2.35 or newer) and `crowdgpt-rs-macos-aarch64` for Macs with Apple
+silicon.
+
+```bash
+base=https://github.com/jpmlima/crowdgpt-rs/releases/download/rs-latest
+curl -LO "$base/crowdgpt-rs-linux-x86_64" -LO "$base/crowdgpt-rs-SHA256SUMS.txt"
+sha256sum --ignore-missing -c crowdgpt-rs-SHA256SUMS.txt
+install -m 755 crowdgpt-rs-linux-x86_64 ~/.local/bin/crowdgpt-rs
+```
+
+With the CrowdGPT client installed no CUDA toolkit is needed, the program uses
+the CUDA 12 NVRTC and cuBLAS of the client's venv. A Mac binary downloaded with
+a browser may need `xattr -d com.apple.quarantine` before macOS runs it.
+
 ## Backends and precision
 
 | Backend | Detection | Runtime compiler | BLAS | Default precision | `X-Client-Backend` |
@@ -155,6 +174,13 @@ On Linux no CUDA/ROCm toolkit is needed at build time: CUDA is loaded
 dynamically through `cudarc` and ROCm through `libloading`. On macOS the Metal
 framework ships with the OS.
 
+On Linux the binary itself prefers the CUDA 12 NVRTC and cuBLAS of the
+CrowdGPT Python venv when it has them. It links them into
+`~/.cache/crowdgpt-rs/libshim` and starts itself again with that directory
+first on `LD_LIBRARY_PATH`, because the loader reads that path only at start-up
+and a CUDA 13 NVRTC no longer compiles for Pascal. `CROWDGPT_RS_CUDA_LIBS=0`
+turns this off.
+
 `run.sh` extends `LD_LIBRARY_PATH` automatically using, in order:
 `CROWDGPT_NVIDIA_DIR` (a `site-packages/nvidia` dir), the CrowdGPT Python venv
 (`~/.local/share/crowdgpt/.venv`), and the system CUDA toolkit
@@ -220,9 +246,9 @@ or the `CROWDGPT_PASSWORD` / `CROWDGPT_TOKEN` environment variables.
 
 ### Running from the CrowdGPT client
 
-The CrowdGPT client can start crowdgpt-rs in place of its Burn engine. Start
-the client with `CROWDGPT_BURN_BIN` set to the path of the crowdgpt-rs binary
-and pick a Burn CUDA or ROCm backend in it.
+Since 4.50 the CrowdGPT client lists crowdgpt-rs (CUDA), (ROCm) and (Metal)
+among its backends. It runs the binary set in `CROWDGPT_RS_BIN`, else a
+`crowdgpt-rs` next to its `client.py`, else the one on the `PATH`.
 
 The client runs `crowdgpt-rs run --server URL --no-tui --device cuda ...`.
 The leading `run` is dropped, `--device cuda|rocm|metal` sets
@@ -254,7 +280,8 @@ for, and a delta it does not expect can be rejected.
 | `CROWDGPT_DILOCO_INNER` | `0` | Value reported as `dilocoInner` in the submit metadata |
 | `CROWDGPT_ROCM_VRAM_FRACTION` | — | `0.5`–`1.0`: scale the memory budget on discrete AMD GPUs |
 | `CROWDGPT_EMAIL` | — | Email for `--register` |
-| `CROWDGPT_VENV_NVIDIA` | Python venv path | `run.sh`: `site-packages/nvidia` dir of the CrowdGPT venv |
+| `CROWDGPT_VENV_NVIDIA` | Python venv path | `site-packages/nvidia` dir of the CrowdGPT venv, for `run.sh` and the binary |
+| `CROWDGPT_RS_CUDA_LIBS` | — | `0`: the binary keeps the loader's own search for NVRTC and cuBLAS instead of the venv's |
 
 Settings that also have a command-line option or are described above:
 `CROWDGPT_BACKEND`, `CROWDGPT_DTYPE`, `CROWDGPT_STATE_DIR`, `CROWDGPT_TOKEN`,
