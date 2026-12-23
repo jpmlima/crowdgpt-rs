@@ -7,12 +7,17 @@ asks for. It supports **NVIDIA (CUDA)**, **AMD (ROCm)** and **Apple (Metal)**
 with two training precisions, **fp32** and **bf16 autocast parity**. It runs on
 Linux and macOS; Windows is not supported (WSL2 works).
 
-The binary has two modes:
+The binary has three modes:
 
 - **volunteer client** (default): logs in, fetches tasks from the coordinator,
   trains on the local GPU and uploads the sparse delta;
 - **`--bench`**: local training-step throughput benchmark (`ng-throughput-1`),
-  for v1.6 or, with `--v17`, for v1.7.
+  for v1.6 or, with `--v17`, for v1.7;
+- **`--check`**: tells whether this machine can train. It opens the GPU, which
+  loads NVRTC and cuBLAS and compiles the kernels, then checks one kernel and
+  one GEMM against the CPU. It prints one `[check] ok <device>` or
+  `[check] fail <reason>` line and exits 0 or 1, without weights and without
+  talking to the coordinator. `--device cuda|rocm|metal` picks the backend.
 
 [CHANGELOG.md](./CHANGELOG.md) lists what has changed, with the speed-ups
 each change measured.

@@ -8,6 +8,7 @@
 #![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 
 mod backend;
+mod check;
 mod client;
 #[cfg(target_os = "linux")]
 mod cuda_libs;
@@ -53,6 +54,11 @@ struct Args {
     /// Run the local throughput benchmark instead of the volunteer client
     #[arg(long)]
     bench: bool,
+
+    /// Check that this machine can train (opens the GPU, compiles the kernels and runs one
+    /// kernel and one GEMM against the CPU), print one `[check] ok|fail` line and exit 0 or 1
+    #[arg(long)]
+    check: bool,
 
     // ------------------------------------------------------------------
     // Volunteer client options
@@ -207,13 +213,15 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     cuda_libs::reexec_with_venv_libs();
     let args = Args::parse_from(strip_run_subcommand(std::env::args_os().collect()));
-    if let Some(device) = args.device.as_deref()
-        && std::env::var_os("CROWDGPT_BACKEND").is_none()
-    {
-        let backend = backend_for_device(device).map_err(|e| anyhow!(e))?;
-        // SAFETY: set before any other thread starts; the backend reads it on open.
-        unsafe { std::env::set_var("CROWDGPT_BACKEND", backend) };
+    if args.check {
+        let result = select_backend(&args).and_then(|()| {
+            let dev = backend::Device::new().context("opening the GPU")?;
+            check::run(&dev)
+        });
+        println!("{}", check::line(&result));
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
+    select_backend(&args)?;
     if !args.bench {
         return run_volunteer_client(args);
     }
@@ -221,6 +229,18 @@ fn main() -> Result<()> {
         return run_bench_v17(args);
     }
     run_bench(args)
+}
+
+/// Set `CROWDGPT_BACKEND` from `--device` unless it is already set.
+fn select_backend(args: &Args) -> Result<()> {
+    if let Some(device) = args.device.as_deref()
+        && std::env::var_os("CROWDGPT_BACKEND").is_none()
+    {
+        let backend = backend_for_device(device).map_err(|e| anyhow!(e))?;
+        // SAFETY: set before any other thread starts; the backend reads it on open.
+        unsafe { std::env::set_var("CROWDGPT_BACKEND", backend) };
+    }
+    Ok(())
 }
 
 fn run_volunteer_client(args: Args) -> Result<()> {
@@ -1244,6 +1264,14 @@ mod cli_tests {
         assert!(!a.bench && a.anon && a.no_tui);
         assert_eq!(a.device.as_deref(), Some("cuda"));
         assert_eq!(a.rounds, 1);
+    }
+
+    #[test]
+    fn check_flag_parses_with_device() {
+        let a = Args::try_parse_from(argv(&["crowdgpt-rs", "--check", "--device", "cuda"]))
+            .expect("--check parses");
+        assert!(a.check && !a.bench);
+        assert_eq!(a.device.as_deref(), Some("cuda"));
     }
 
     #[test]
