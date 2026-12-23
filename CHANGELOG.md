@@ -10,6 +10,22 @@ Add a line under **Unreleased** with each pull request.
 
 ## Unreleased
 
+### Fixed
+
+- **v1.7 benchmark warms up twice by default**
+  ([#18](https://github.com/jpmlima/crowdgpt-rs/pull/18)).
+  - **The bug:** with one warm-up micro-step the timed run began with the
+    first micro-step after the keeps were planned. The keep buffers take
+    blocks out of the allocator cache, so that micro-step allocated its
+    scratch again and the benchmark reported a few cache misses per
+    micro-step that are really a one-off.
+  - **The fix:** `--warmup` defaults to 2 and the README's v1.7 example
+    uses it. Training itself is unchanged, the refill happens once per
+    session.
+  - **Measured** (fp32, batch 2 x 2048, 5 blocks kept): misses per timed
+    micro-step 8.8 → 0.2 with keeps on and 4.2 → 0.0 with them off.
+    Tokens per second unchanged within noise.
+
 ### Performance
 
 - **v1.7 DeltaNet chunk recurrence in one kernel per layer**
