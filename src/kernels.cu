@@ -1229,6 +1229,226 @@ extern "C" __global__ void k_rope_interleaved_fwd(float* out, const float* in,
         dst[2 * j + 1] = rnd ? bf16_rne(y2) : y2;
     }
 }
+// Fused GQA q/k preparation, one warp per head-major row (b, h, t) with
+// D <= 4 * warpSize and D even. Reads the projection, flat [B*T, H*D] when
+// src_flat or head-major [B, H, T, D], and in one pass:
+//   - copies it raw to `pre` (if not null);
+//   - applies the q/k RMSNorm like k_rmsnorm_fwd_wr (if has_norm; rstd_out);
+//   - applies the interleaved RoPE like k_rope_interleaved_fwd;
+//   - writes the result to `out` and, if `out_exp` is not null, to its nrep
+//     expanded heads [B, H*nrep, T, D] like k_kv_expand.
+// The arithmetic per element is the same as those kernels'.
+extern "C" __global__ void k_gqa_qk_prep(float* out, float* out_exp, float* pre, float* rstd_out,
+                                         const float* src, int src_flat, const float* w,
+                                         int has_norm, float eps, int rmode,
+                                         const float* cos_tab, const float* sin_tab, int rope_rnd,
+                                         int B, int T, int H, int D, int nrep) {
+    __shared__ float sw[4 * 64];
+    if (has_norm)
+        for (int d = threadIdx.x; d < D; d += blockDim.x) sw[d] = w[d];
+    __syncthreads();
+    const int lane = warp_lane();
+    const int rpb = (int)(blockDim.x / (unsigned int)warpSize);
+    const int rows = B * H * T, half = D >> 1, hx = H * nrep;
+    for (int r = blockIdx.x * rpb + warp_id(); r < rows; r += gridDim.x * rpb) {
+        const int t = r % T, bh = r / T;
+        const int h = bh % H, b = bh / H;
+        const float* xr = src_flat ? src + ((long long)(b * T + t) * H + h) * D : src + (long long)r * D;
+        float v[WR_MAXV];
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            v[i] = (d < D) ? xr[d] : 0.f;
+            s += v[i] * v[i];
+        }
+        if (pre) {
+#pragma unroll
+            for (int i = 0; i < WR_MAXV; i++) {
+                int d = lane + i * warpSize;
+                if (d < D) pre[(long long)r * D + d] = v[i];
+            }
+        }
+        if (has_norm) {
+            float ms = warp_sum(s);
+            ms = WARP_SHFL(ms, 0) / (float)D;
+            float rs = rsqrtf(ms + eps);
+#pragma unroll
+            for (int i = 0; i < WR_MAXV; i++) {
+                int d = lane + i * warpSize;
+                if (d >= D) break;
+                float we = sw[d];
+                float yv;
+                if (rmode == 2) {
+                    float wn = bf16_rne(we);
+                    float an = v[i] * rs;
+                    yv = bf16_rne(an * wn);
+                } else {
+                    yv = v[i] * rs * we;
+                    if (rmode == 1) yv = bf16_rne(yv);
+                }
+                v[i] = yv;
+            }
+            if (lane == 0) rstd_out[r] = rs;
+        }
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            // Lanes 2j and 2j+1 hold the pair (all lanes take part in the shuffle).
+            const float p = WARP_SHFL(v[i], lane ^ 1);
+            const int d = lane + i * warpSize;
+            if (d >= D) break;
+            const bool even = (d & 1) == 0;
+            float x1 = even ? v[i] : p, x2 = even ? p : v[i];
+            const int j = d >> 1;
+            if (rope_rnd) { x1 = bf16_rne(x1); x2 = bf16_rne(x2); }
+            float c = cos_tab[t * half + j], sn = sin_tab[t * half + j];
+            if (rope_rnd) { c = bf16_rne(c); sn = bf16_rne(sn); }
+            float y;
+            if (even) {
+                float y1 = rope_rnd ? bf16_rne(x1 * c) - bf16_rne(x2 * sn) : x1 * c - x2 * sn;
+                y = rope_rnd ? bf16_rne(y1) : y1;
+            } else {
+                float y2 = rope_rnd ? bf16_rne(x1 * sn) + bf16_rne(x2 * c) : x1 * sn + x2 * c;
+                y = rope_rnd ? bf16_rne(y2) : y2;
+            }
+            out[(long long)r * D + d] = y;
+            if (out_exp)
+                for (int e = 0; e < nrep; e++)
+                    out_exp[(((long long)b * hx + h * nrep + e) * T + t) * D + d] = y;
+        }
+    }
+}
+// Fused GQA v preparation over head-major elements of [B, Nkv, T, D]: reads
+// the projection (flat [B*T, Nkv*D] when src_flat, else head-major), writes it
+// raw to `raw`, `pre` and `v0_out` (each if not null), mixes in the value
+// residual like k_vres_mix_fwd (if has_vres) and writes the mixed value to
+// `mix` and its nrep expanded heads to `v_exp` like k_kv_expand.
+extern "C" __global__ void k_gqa_v_prep(float* raw, float* mix, float* v_exp, float* pre,
+                                        float* v0_out, const float* src, int src_flat,
+                                        const float* v0, float lam, int has_vres, int rnd,
+                                        int B, int T, int Nkv, int D, int nrep) {
+    const long long n = (long long)B * Nkv * T * D;
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    const int hx = Nkv * nrep;
+    float l = rnd ? bf16_rne(lam) : lam;
+    float om = rnd ? bf16_rne(1.f - l) : (1.f - l);
+    for (long long j = (long long)blockIdx.x * blockDim.x + threadIdx.x; j < n; j += stride) {
+        const int d = (int)(j % D);
+        const long long row = j / D;
+        const int t = (int)(row % T);
+        const long long bg = row / T;
+        const int g = (int)(bg % Nkv), b = (int)(bg / Nkv);
+        const float x = src_flat ? src[((long long)(b * T + t) * Nkv + g) * D + d] : src[j];
+        raw[j] = x;
+        if (pre) pre[j] = x;
+        if (v0_out) v0_out[j] = x;
+        float m = x;
+        if (has_vres && rnd) {
+            float t1 = bf16_rne(om * bf16_rne(x));
+            float t2 = bf16_rne(l * bf16_rne(v0[j]));
+            m = bf16_rne(t1 + t2);
+        } else if (has_vres) {
+            // The fused multiply-add NVRTC makes of k_vres_mix_fwd's fp32 path.
+            m = fmaf(l, v0[j], om * x);
+        }
+        mix[j] = m;
+        for (int e = 0; e < nrep; e++)
+            v_exp[(((long long)b * hx + g * nrep + e) * T + t) * D + d] = m;
+    }
+}
+// Fused DeltaNet input and output passes (CUDA/ROCm), head-major rows
+// (b, h, t) of D <= 4 * warpSize, one warp per row. Same arithmetic as the
+// kernels they replace.
+// q or k: flat [B*T, H*D] -> head-major `raw`, L2-normalized `out` and the
+// norm (k_flat_to_oh, then k_l2norm_fwd_wr).
+extern "C" __global__ void k_dn_l2_prep(float* raw, float* out, float* norm_out, const float* src,
+                                        int B, int T, int H, int D, float eps) {
+    const int lane = warp_lane();
+    const int rpb = (int)(blockDim.x / (unsigned int)warpSize);
+    const int rows = B * H * T;
+    for (int r = blockIdx.x * rpb + warp_id(); r < rows; r += gridDim.x * rpb) {
+        const int t = r % T, bh = r / T;
+        const int h = bh % H, b = bh / H;
+        const float* xr = src + ((long long)(b * T + t) * H + h) * D;
+        float v[WR_MAXV];
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            v[i] = (d < D) ? xr[d] : 0.f;
+            s += v[i] * v[i];
+        }
+        float norm = sqrtf(WARP_SHFL(warp_sum(s), 0));
+        if (lane == 0) norm_out[r] = norm;
+        float inv = 1.f / fmaxf(norm, eps);
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            if (d < D) {
+                raw[(long long)r * D + d] = v[i];
+                out[(long long)r * D + d] = v[i] * inv;
+            }
+        }
+    }
+}
+// g: flat [B*T, H*D] -> head-major `g_raw` and silu(g) (k_flat_to_oh, then
+// k_silu_fwd). Elementwise over the head-major output.
+extern "C" __global__ void k_dn_g_prep(float* g_raw, float* gout, const float* src, int B, int T,
+                                       int H, int D, int rnd) {
+    const long long n = (long long)B * H * T * D;
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long j = (long long)blockIdx.x * blockDim.x + threadIdx.x; j < n; j += stride) {
+        const int d = (int)(j % D);
+        const long long row = j / D;
+        const int t = (int)(row % T);
+        const long long bh = row / T;
+        const int h = (int)(bh % H), b = (int)(bh / H);
+        float v = src[((long long)(b * T + t) * H + h) * D + d];
+        g_raw[j] = v;
+        float y = v / (1.f + expf(-v));
+        gout[j] = rnd ? bf16_rne(y) : y;
+    }
+}
+// Output: onv = RMSNorm(o_raw) with weight w (k_rmsnorm_fwd_wr, rmode 0;
+// rstd into rstd_out), then out_flat = onv * gout in the flat layout,
+// rounded when rnd (k_mul_out, then k_oh_to_flat).
+extern "C" __global__ void k_dn_out(float* out_flat, float* onv, float* rstd_out, const float* o_raw,
+                                    const float* gout, const float* w, int B, int T, int H, int D,
+                                    float eps, int rnd) {
+    __shared__ float sw[4 * 64];
+    for (int d = threadIdx.x; d < D; d += blockDim.x) sw[d] = w[d];
+    __syncthreads();
+    const int lane = warp_lane();
+    const int rpb = (int)(blockDim.x / (unsigned int)warpSize);
+    const int rows = B * H * T;
+    for (int r = blockIdx.x * rpb + warp_id(); r < rows; r += gridDim.x * rpb) {
+        const int t = r % T, bh = r / T;
+        const int h = bh % H, b = bh / H;
+        const float* xr = o_raw + (long long)r * D;
+        float v[WR_MAXV];
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            v[i] = (d < D) ? xr[d] : 0.f;
+            s += v[i] * v[i];
+        }
+        float ms = warp_sum(s);
+        ms = WARP_SHFL(ms, 0) / (float)D;
+        float rs = rsqrtf(ms + eps);
+        float* of = out_flat + ((long long)(b * T + t) * H + h) * D;
+#pragma unroll
+        for (int i = 0; i < WR_MAXV; i++) {
+            int d = lane + i * warpSize;
+            if (d >= D) break;
+            float y = v[i] * rs * sw[d];
+            onv[(long long)r * D + d] = y;
+            float val = y * gout[(long long)r * D + d];
+            of[d] = rnd ? bf16_rne(val) : val;
+        }
+        if (lane == 0) rstd_out[r] = rs;
+    }
+}
 // Head-major inverse RoPE: out [B,H,T,Dh] from grad_in [B,H,T,Dh].
 extern "C" __global__ void k_rope_interleaved_bwd_flat(float* out, const float* grad_in,
                                                        const float* cos_tab, const float* sin_tab,

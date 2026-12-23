@@ -701,15 +701,43 @@ pub fn dn_forward(
 ) -> Result<()> {
     let rows_hd = s.bh * s.t;
     let _ = tmp_hm;
-    flat_to_heads(dev, &s.q_raw, q_flat, s.b, s.t, s.nh, s.hd)?;
-    k_l2norm_fwd(dev, &s.qn, &s.qnorm, &s.q_raw, rows_hd, s.hd)?;
-    flat_to_heads(dev, &s.k_raw, k_flat, s.b, s.t, s.nh, s.hd)?;
-    k_l2norm_fwd(dev, &s.kn, &s.knorm, &s.k_raw, rows_hd, s.hd)?;
+    // Layout, L2 norm, SiLU and the output norm and gate: fused passes on
+    // CUDA and ROCm, else one kernel per step.
+    let fused = io_fused(dev, s.hd);
+    if fused {
+        l2_prep(dev, s, &s.q_raw, &s.qn, &s.qnorm, q_flat)?;
+        l2_prep(dev, s, &s.k_raw, &s.kn, &s.knorm, k_flat)?;
+    } else {
+        flat_to_heads(dev, &s.q_raw, q_flat, s.b, s.t, s.nh, s.hd)?;
+        k_l2norm_fwd(dev, &s.qn, &s.qnorm, &s.q_raw, rows_hd, s.hd)?;
+        flat_to_heads(dev, &s.k_raw, k_flat, s.b, s.t, s.nh, s.hd)?;
+        k_l2norm_fwd(dev, &s.kn, &s.knorm, &s.k_raw, rows_hd, s.hd)?;
+    }
     flat_to_heads(dev, &s.v, v_flat, s.b, s.t, s.nh, s.hd)?;
-    flat_to_heads(dev, &s.g_raw, g_flat, s.b, s.t, s.nh, s.hd)?;
+    if fused {
+        dev.launch(
+            "k_dn_g_prep",
+            (grid_for(s.nt_h), 1, 1),
+            (256, 1, 1),
+            &[
+                Arg::buf(&s.g_raw),
+                Arg::buf(&s.gout),
+                Arg::buf(g_flat),
+                i32a(s.b as i32),
+                i32a(s.t as i32),
+                i32a(s.nh as i32),
+                i32a(s.hd as i32),
+                i32a(bf16 as i32),
+            ],
+        )?;
+    } else {
+        flat_to_heads(dev, &s.g_raw, g_flat, s.b, s.t, s.nh, s.hd)?;
+    }
     k_copy(dev, &s.alpha_raw, alpha_flat, s.nt_hh)?;
     k_copy(dev, &s.beta_raw, beta_flat, s.nt_hh)?;
-    k_silu_fwd(dev, &s.gout, &s.g_raw, s.nt_h, bf16)?;
+    if !fused {
+        k_silu_fwd(dev, &s.gout, &s.g_raw, s.nt_h, bf16)?;
+    }
     preprocess_alpha_beta(dev, s)?;
 
     let st = s.st();
@@ -722,6 +750,27 @@ pub fn dn_forward(
             let sn = s.states.slice((c + 1) * st..(c + 2) * st);
             chunk_forward(dev, s, c, &sb, &sn)?;
         }
+    }
+    if fused {
+        return dev.launch(
+            "k_dn_out",
+            ((s.bh * s.t).div_ceil(8) as u32, 1, 1),
+            (256, 1, 1),
+            &[
+                Arg::buf(out_flat),
+                Arg::buf(&s.o_norm_val),
+                Arg::buf(&s.o_rstd),
+                Arg::buf(&s.o_raw),
+                Arg::buf(&s.gout),
+                Arg::buf(o_norm_w),
+                i32a(s.b as i32),
+                i32a(s.t as i32),
+                i32a(s.nh as i32),
+                i32a(s.hd as i32),
+                Arg::F32(cfg.rms_eps),
+                i32a(bf16 as i32),
+            ],
+        );
     }
     k_rmsnorm_fwd(
         dev,
@@ -739,6 +788,38 @@ pub fn dn_forward(
     k_mul_out(dev, &val, &s.o_norm_val, &s.gout, s.nt_h)?;
     heads_to_flat(dev, out_flat, &val, s.b, s.t, s.nh, s.hd, bf16)?;
     Ok(())
+}
+
+/// Whether [`dn_forward`] runs its input and output passes fused
+/// (`k_dn_l2_prep`, `k_dn_g_prep`, `k_dn_out`): CUDA and ROCm, head dim up
+/// to 128.
+fn io_fused(dev: &Device, hd: usize) -> bool {
+    fused_prep_allowed()
+        && hd <= 128
+        && dev.has_kernel("k_dn_l2_prep")
+        && dev.has_kernel("k_dn_g_prep")
+        && dev.has_kernel("k_dn_out")
+}
+
+/// `k_dn_l2_prep`: flat q or k into head-major `raw`, L2-normalized `out`
+/// and the row norms `norm`.
+fn l2_prep(dev: &Device, s: &DnScratch, raw: &Buf, out: &Buf, norm: &Buf, src: &Buf) -> Result<()> {
+    dev.launch(
+        "k_dn_l2_prep",
+        ((s.bh * s.t).div_ceil(8) as u32, 1, 1),
+        (256, 1, 1),
+        &[
+            Arg::buf(raw),
+            Arg::buf(out),
+            Arg::buf(norm),
+            Arg::buf(src),
+            i32a(s.b as i32),
+            i32a(s.t as i32),
+            i32a(s.nh as i32),
+            i32a(s.hd as i32),
+            Arg::F32(1e-6),
+        ],
+    )
 }
 
 /// Backward of DeltaNet. `d_out_flat` is `[B*T, NH*HD]`; writes flat gradients
