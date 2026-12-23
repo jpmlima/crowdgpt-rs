@@ -12,6 +12,14 @@ Add a line under **Unreleased** with each pull request.
 
 ### Added
 
+- **`--check` says whether this machine can train**
+  ([#25](https://github.com/jpmlima/crowdgpt-rs/pull/25)).
+  It opens the GPU, compiles the kernels and checks one kernel and one GEMM
+  against the CPU, then prints `[check] ok <device>` or
+  `[check] fail <reason>` and exits 0 or 1. It needs no weights and doesn't
+  talk to the coordinator, so the CrowdGPT client can run it before it picks
+  crowdgpt-rs over Burn. It takes about 3 s, most of it the kernel compile.
+
 - **Binaries on the rs-latest release**
   ([#22](https://github.com/jpmlima/crowdgpt-rs/pull/22),
   [#23](https://github.com/jpmlima/crowdgpt-rs/pull/23),
