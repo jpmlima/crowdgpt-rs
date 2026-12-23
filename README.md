@@ -33,19 +33,22 @@ client. A cohort task can override this with `crossCheck.targetAutocast`
 
 ### bf16 mode
 
-The bf16 path is **bit-compatible with PyTorch bf16 autocast**, using explicit
+The bf16 path follows PyTorch bf16 autocast, using explicit
 round-to-nearest-even at every point where autocast inserts a bf16 cast:
 
 - linear projections round inputs, weights and output to bf16 while accumulating
   in fp32 (`C = round_bf16(round_bf16(A) @ round_bf16(W)^T)`);
 - LayerNorm, softmax, embedding and cross-entropy stay fp32;
 - SwiGLU rounds its intermediate and output;
-- attention runs the fp32 math on bf16-rounded Q/K/V and rounds the result;
+- by default attention runs fp32 math on bf16-rounded Q/K/V and rounds the result;
+- in v1.7 the residual stream stays in fp32 across loop and MTP boundaries.
+  Fused RMSNorm rounds after scaling. Rotary embeddings follow the eager
+  PyTorch bf16 products in both forward and backward;
 - every micro-batch gradient contribution is rounded to bf16 before being added
   to the fp32 master gradient.
 
 The tensors the model keeps stay fp32, so the same code runs on every backend.
-How the bf16 matrix products run depends on the GPU:
+The GPU determines how the bf16 matrix products run.
 
 - **Native (CUDA, compute capability 8.0 and newer: Ampere, Ada, Hopper,
   Blackwell).** The linear layers and the LM head run on cuBLAS bf16 GEMMs
@@ -54,21 +57,39 @@ How the bf16 matrix products run depends on the GPU:
   once per group of projections, and the weight matrices once per optimizer
   step when their bf16 copies fit in memory (about 1.3 GB for v1.7). Attention keeps the fp32 math on
   bf16-rounded Q/K/V.
-- **Emulated (older CUDA cards such as Pascal and Turing, ROCm, Metal).** The
+- **Native (Linux ROCm, hipBLAS 3.x).** Automatic selection enables packed
+  bf16 GEMMs on gfx1201. Set `CROWDGPT_BF16_GEMM=native` to request them on
+  another ROCm GPU. Check the startup log for `hipblasGemmEx`. If support is
+  missing or the startup probe fails, the backend uses emulation.
+- **Emulated (older CUDA cards such as Pascal and Turing, other ROCm GPUs by
+  default, Metal).** The
   operands are rounded to bf16 values in fp32 tensors and multiplied with fp32
   GEMMs. On cards without bf16 tensor cores this is also the fastest path.
 
-Both paths round at the same points, so they differ only in the order of the
-fp32 accumulation, at the level of float rounding. The bf16 mode is verified by
+With default attention, both paths round at the same points. Differences in
+fp32 accumulation order can affect the low bits. Check the bf16 mode by
 comparing model losses and per-parameter gradient norms against the official
 Python client on identical inputs.
 
 To compare the paths on one card, `CROWDGPT_BF16_GEMM=emulate` forces the
-emulated path and `=native` forces cuBLAS bf16 GEMMs (also on pre-Ampere cards,
-where cuBLAS runs them without tensor cores, so slower). On the native path,
-`CROWDGPT_BF16_WEIGHT_COPY=0` drops the bf16 weight copies (less memory; the
-weights are then converted at each GEMM) and `CROWDGPT_BF16_COPIES=0` turns off
+emulated path. On CUDA, `=native` forces cuBLAS bf16 GEMMs, even on pre-Ampere
+cards where cuBLAS runs them without tensor cores. On the native path,
+`CROWDGPT_BF16_WEIGHT_COPY=0` drops the bf16 weight copies to save memory
+and converts the weights at each GEMM. `CROWDGPT_BF16_COPIES=0` turns off
 every bf16 copy, converting both operands at every GEMM.
+
+For offline v1.7 experiments, `CROWDGPT_BF16_ATTN=1` also enables native
+batched BF16 GEMMs for grouped-query attention on supported ROCm systems.
+The default is off. Look for `ROCm BF16 attention: hipblasGemmStridedBatchedEx`
+at startup. A missing symbol or failed probe keeps the original SGEMM path.
+The new path packs Q/K/V and the output gradient once per attention pass
+when the copy cache is available. It rounds attention probabilities and
+score gradients on input to the batched products. Accumulation, softmax
+and DeltaNet recurrence stay in fp32. This changes rounding. Test compatibility
+with peers on your hardware before enabling it in a shared pool.
+
+Run the ROCm checks on an idle GPU with
+`CROWDGPT_BACKEND=rocm CROWDGPT_BF16_GEMM=native CROWDGPT_BF16_ATTN=1 cargo test --release bf16 -- --ignored --test-threads=1`.
 
 ## Testing and build
 

@@ -845,8 +845,14 @@ pub(crate) fn attention_forward(
     t: usize,
     nh: usize,
     dh: usize,
+    bf16: bool,
 ) -> Result<()> {
     let bh = b * nh;
+    let fast = bf16 && dev.native_bf16_attention();
+    // Keep head-major inputs packed across all causal tiles. Scores are mutable.
+    let _q = bf16_operand(dev, fast, q, bh * t * dh)?;
+    let _k = bf16_operand(dev, fast, k, bh * t * dh)?;
+    let _v = bf16_operand(dev, fast, v, bh * t * dh)?;
     let scale = 1.0f32 / (dh as f32).sqrt();
     let qs_max = 256usize;
     let mut i0 = 0usize;
@@ -861,8 +867,11 @@ pub(crate) fn attention_forward(
         let v_pref = v.slice(0..kv_len);
         {
             let sv = s.slice(0..sz);
-            dev.bgemm_nt(
+            dev.attention_gemm(
+                fast,
                 bh,
+                false,
+                true,
                 qs,
                 e,
                 dh,
@@ -891,8 +900,11 @@ pub(crate) fn attention_forward(
         {
             let p = s.slice(0..sz);
             let ov = o.slice(i0 * dh..i0 * dh + q_len);
-            dev.bgemm_nn(
+            dev.attention_gemm(
+                fast,
                 bh,
+                false,
+                false,
                 qs,
                 dh,
                 e,
@@ -927,8 +939,15 @@ pub(crate) fn attention_backward(
     t: usize,
     nh: usize,
     dh: usize,
+    bf16: bool,
 ) -> Result<()> {
     let bh = b * nh;
+    let fast = bf16 && dev.native_bf16_attention();
+    // Keep head-major inputs packed across all causal tiles. Scores are mutable.
+    let _q = bf16_operand(dev, fast, q, bh * t * dh)?;
+    let _k = bf16_operand(dev, fast, k, bh * t * dh)?;
+    let _v = bf16_operand(dev, fast, v, bh * t * dh)?;
+    let _do = bf16_operand(dev, fast, do_, bh * t * dh)?;
     let nt = b * t;
     let scale = 1.0f32 / (dh as f32).sqrt();
     let qs_max = 256usize;
@@ -949,8 +968,11 @@ pub(crate) fn attention_backward(
         let do_chunk = do_.slice(i0 * dh..i0 * dh + q_len);
         {
             let sv = s.slice(0..sz);
-            dev.bgemm_nt(
+            dev.attention_gemm(
+                fast,
                 bh,
+                false,
+                true,
                 qs,
                 e,
                 dh,
@@ -979,8 +1001,11 @@ pub(crate) fn attention_backward(
         let p = s.slice(0..sz);
         {
             let dpv = dp.slice(0..sz);
-            dev.bgemm_nt(
+            dev.attention_gemm(
+                fast,
                 bh,
+                false,
+                true,
                 qs,
                 e,
                 dh,
@@ -1011,8 +1036,11 @@ pub(crate) fn attention_backward(
         let ds = dp.slice(0..sz);
         {
             let dqv = dq.slice(i0 * dh..i0 * dh + q_len);
-            dev.bgemm_nn(
+            dev.attention_gemm(
+                fast,
                 bh,
+                false,
+                false,
                 qs,
                 dh,
                 e,
@@ -1028,8 +1056,11 @@ pub(crate) fn attention_backward(
         }
         {
             let dkv = dk.slice(0..kv_len);
-            dev.bgemm_tn(
+            dev.attention_gemm(
+                fast,
                 bh,
+                true,
+                false,
                 e,
                 dh,
                 qs,
@@ -1045,8 +1076,11 @@ pub(crate) fn attention_backward(
         }
         {
             let dvv = dv.slice(0..kv_len);
-            dev.bgemm_tn(
+            dev.attention_gemm(
+                fast,
                 bh,
+                true,
+                false,
                 e,
                 dh,
                 qs,
@@ -1123,6 +1157,7 @@ pub(crate) fn gqa_block_forward(
     let hd = cfg.head_dim;
     let qd = cfg.q_dim();
     let kvd = cfg.kv_dim();
+    // Q/K have BF16 inputs and weights. The residual stream, including FiLM, stays FP32.
     let rmode = if bf16 { 2 } else { 0 };
 
     k_rmsnorm_fwd(
@@ -1135,12 +1170,11 @@ pub(crate) fn gqa_block_forward(
         nt,
         d,
         cfg.rms_eps,
-        rmode,
+        if bf16 { 1 } else { 0 },
     )?;
     // ln_a feeds several projections: convert it once.
     let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
-    // Note: in bf16 mode, linear input is the bf16-rounded RMSNorm output. Our rmode=2
-    // already bf16-rounded normalized*weight. x_bf16=true.
+    // The FP32 residual is normalized and scaled before the BF16 linear cast.
     linear_fwd(
         dev,
         &sc.ln_a,
@@ -1256,7 +1290,7 @@ pub(crate) fn gqa_block_forward(
     expand_kv_hm(dev, &sc.k_exp, &sc.k, b, t, nkv, nh, hd, cfg.n_rep())?;
     expand_kv_hm(dev, &sc.v_exp, &sc.dv_mix, b, t, nkv, nh, hd, cfg.n_rep())?;
     attention_forward(
-        dev, &sc.q, &sc.k_exp, &sc.v_exp, &sc.o, &sc.scores, b, t, nh, hd,
+        dev, &sc.q, &sc.k_exp, &sc.v_exp, &sc.o, &sc.scores, b, t, nh, hd, bf16,
     )?;
     // With `o_keep` the attention output also stays for this block's backward,
     // which then skips recomputing the attention.
@@ -1292,7 +1326,7 @@ pub(crate) fn gqa_block_forward(
         nt,
         d,
         cfg.rms_eps,
-        rmode,
+        if bf16 { 1 } else { 0 },
     )?;
     // ln_b feeds several projections: convert it once.
     let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
@@ -2011,7 +2045,7 @@ impl V17Engine {
                     nt,
                     cfg.engram_dim,
                     cfg.rms_eps,
-                    if bf16 { 2 } else { 0 },
+                    if bf16 { 1 } else { 0 },
                 )?;
                 linear_fwd(
                     &dev,
@@ -2064,7 +2098,7 @@ impl V17Engine {
                     nt,
                     d,
                     cfg.rms_eps,
-                    if bf16 { 2 } else { 0 },
+                    0,
                 )?;
             }
             // x += loop_emb[lp]
@@ -2161,7 +2195,7 @@ impl V17Engine {
             nt,
             d,
             cfg.rms_eps,
-            if bf16 { 2 } else { 0 },
+            0, // h_final also feeds the FP32 MTP residual. The LM head casts its own input.
         )?;
         Ok(())
     }
@@ -2285,7 +2319,7 @@ fn deltanet_block_forward(
         nt,
         d,
         cfg.rms_eps,
-        if bf16 { 2 } else { 0 },
+        if bf16 { 1 } else { 0 },
     )?;
     // With kept activations the projections, x1 and the MLP projections
     // are written where the backward reads them.
@@ -2459,7 +2493,7 @@ fn deltanet_block_forward(
         nt,
         d,
         cfg.rms_eps,
-        if bf16 { 2 } else { 0 },
+        if bf16 { 1 } else { 0 },
     )?;
     let u1 = act.map_or_else(|| sc.u1.clone(), |a| a.u1.clone());
     let u2 = act.map_or_else(|| sc.u2.clone(), |a| a.u2.clone());
@@ -2568,7 +2602,7 @@ fn gqa_block_backward(
         nt,
         d,
         cfg.rms_eps,
-        rmode,
+        if bf16 { 1 } else { 0 },
     )?;
     // With kept activations the projections are copied, not recomputed.
     // ln_a feeds several projections: convert it once.
@@ -2708,7 +2742,7 @@ fn gqa_block_backward(
         Some(o) => o.clone(),
         None => {
             attention_forward(
-                dev, &sc.q, &sc.k_exp, &sc.v_exp, &sc.o, &sc.scores, b, t, nh, hd,
+                dev, &sc.q, &sc.k_exp, &sc.v_exp, &sc.o, &sc.scores, b, t, nh, hd, bf16,
             )?;
             heads_to_flat(dev, &sc.o_flat, &sc.o, b, t, nh, hd, bf16)?;
             sc.o_flat.clone()
@@ -2748,7 +2782,7 @@ fn gqa_block_backward(
         nt,
         d,
         cfg.rms_eps,
-        rmode,
+        if bf16 { 1 } else { 0 },
     )?;
     let (u1, u2) = match act {
         Some(a) => (a.u1.clone(), a.u2.clone()),
@@ -2924,7 +2958,7 @@ fn gqa_block_backward(
     let dv_exp = dev.alloc_uninit(nt * qd)?;
     attention_backward(
         dev, &sc.q, &sc.k_exp, &sc.v_exp, &d_o, &dq_out, &dk_exp, &dv_exp, &sc.scores, &sc.dp, b,
-        t, nh, hd,
+        t, nh, hd, bf16,
     )?;
     // dk_exp/dv_exp are [B, nh*T, hd] head-major for all query heads; reduce to kv heads.
     let dk_red = dev.alloc_uninit(nt * kvd)?;
@@ -3186,7 +3220,7 @@ fn deltanet_block_backward(
     let qd = cfg.q_dim();
     let nh = cfg.n_heads;
     let mlp = cfg.mlp_hidden;
-    let rmode = if bf16 { 2 } else { 0 };
+    let rmode = if bf16 { 1 } else { 0 };
     if qd != d {
         bail!("DeltaNet inner dim != dim not supported");
     }
@@ -3894,7 +3928,7 @@ fn mtp_forward(
     bf16: bool,
 ) -> Result<()> {
     let d = cfg.dim;
-    let rmode = if bf16 { 2 } else { 0 };
+    let rmode = if bf16 { 1 } else { 0 };
     // norm_h(h) -> nh ; norm_e(next_emb) -> ne ; concat -> fused [rows, 2D]
     let nh = dev.alloc(rows * d)?;
     let ne = dev.alloc(rows * d)?;
@@ -3982,7 +4016,7 @@ fn mtp_backward(
     accum_h: bool,
 ) -> Result<()> {
     let d = cfg.dim;
-    let rmode = if bf16 { 2 } else { 0 };
+    let rmode = if bf16 { 1 } else { 0 };
     let nh = dev.alloc(rows * d)?;
     let ne = dev.alloc(rows * d)?;
     let rstd = dev.alloc(rows)?;
