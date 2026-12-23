@@ -377,6 +377,13 @@ pub trait Backend: Send + Sync {
     }
     /// Restart the high-water mark from the current reservation.
     fn reset_peak_reserved(&self) {}
+    /// (bytes in live blocks, their high-water mark since the last
+    /// [`Backend::reset_peak_live`]), when the backend has a block cache.
+    fn live_bytes(&self) -> Option<(u64, u64)> {
+        None
+    }
+    /// Restart the live high-water mark from the bytes live now.
+    fn reset_peak_live(&self) {}
     /// `CROWDGPT_KPROF`: per-key (calls, total GPU ms) since the last call,
     /// slowest first; `None` when profiling is off or unsupported.
     fn kprof_take(&self) -> Option<Vec<(String, u64, f64)>> {
@@ -830,6 +837,16 @@ impl Device {
         self.inner.reset_peak_reserved()
     }
 
+    /// See [`Backend::live_bytes`].
+    pub fn live_bytes(&self) -> Option<(u64, u64)> {
+        self.inner.live_bytes()
+    }
+
+    /// See [`Backend::reset_peak_live`].
+    pub fn reset_peak_live(&self) {
+        self.inner.reset_peak_live()
+    }
+
     /// Drop the kernel timings gathered so far (`CROWDGPT_KPROF`).
     /// Take the kernel timings gathered since the last reset or drain.
     pub fn kprof_drain(&self) -> Option<Vec<(String, u64, f64)>> {
@@ -890,6 +907,11 @@ impl Device {
     /// Driver-reported (free bytes, total bytes), excluding cached blocks.
     pub fn mem_info_driver(&self) -> (u64, u64) {
         self.inner.mem_info_driver()
+    }
+
+    /// (free bytes, total bytes), counting the allocator's cached blocks as free.
+    pub fn mem_info(&self) -> (u64, u64) {
+        self.inner.mem_info()
     }
 
     /// (free GiB, total GiB)
@@ -1275,6 +1297,10 @@ pub fn ram_total_bytes() -> Option<u64> {
 /// Number and total bytes of `Device::alloc` calls since start (profiling).
 pub static ALLOC_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ALLOC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Blocks a backend's allocator cache took from and gave back to the driver
+/// since start (profiling): what its cache missed.
+pub static DRIVER_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DRIVER_FREES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
 mod bf16_copy_tests {

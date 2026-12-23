@@ -1596,6 +1596,10 @@ pub struct V17Engine {
     /// `plan_attn_keep`). None: the backward recomputes the attention.
     attn_keep: Vec<Option<Buf>>,
     attn_keep_planned: bool,
+    /// How far the first micro-step took the allocator's live bytes above
+    /// what it held at the end (its scratch at the peak), when the backend
+    /// tracks live bytes; set when the keeps are planned.
+    step_scratch: Option<u64>,
     /// bf16 copies of the weight matrices for native bf16 GEMMs, made again
     /// after each optimizer step, so the GEMMs of a window do not convert the
     /// weights each time (see `plan_bf16_weights`).
@@ -1938,6 +1942,7 @@ impl V17Engine {
             prof: V17Prof::new(crate::env_flag("CROWDGPT_V17_PROF")),
             attn_keep: Vec::new(),
             attn_keep_planned: false,
+            step_scratch: None,
             w_bf16: Vec::new(),
             act_keep: Vec::new(),
             mem_cap: None,
@@ -4366,6 +4371,11 @@ impl V17Engine {
 
         let mut prof = std::mem::replace(&mut self.prof, V17Prof::new(false));
         prof.start(&dev)?;
+        if !self.attn_keep_planned {
+            // Measure this step's scratch from what the engine holds now, not
+            // from an earlier engine on the same device.
+            dev.reset_peak_live();
+        }
         let x_ids = self.sc.x_ids.slice(0..nt);
         dev.memcpy_htod_i32(x, &x_ids)?;
         self.forward_features(x, &x_ids)?;
@@ -4760,6 +4770,9 @@ impl V17Engine {
         self.prof = prof;
         if !self.attn_keep_planned {
             self.attn_keep_planned = true;
+            self.step_scratch = dev
+                .live_bytes()
+                .map(|(live, peak)| peak.saturating_sub(live));
             self.plan_attn_keep()?;
             self.plan_bf16_weights()?;
             self.plan_act_keep()?;
@@ -4783,7 +4796,15 @@ impl V17Engine {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(256);
         let (free, total) = self.gpu.mem_info_driver();
-        let mut budget = free.saturating_sub(margin_mb << 20);
+        // With live bytes tracked, what this process can still use is the
+        // driver's free memory plus the cached blocks, less the scratch the
+        // step needs at its peak. Otherwise the cached blocks are taken to
+        // be that scratch.
+        let mut budget = match self.step_scratch {
+            Some(scratch) => self.gpu.mem_info().0.saturating_sub(scratch),
+            None => free,
+        }
+        .saturating_sub(margin_mb << 20);
         if self.gpu.unified_memory() {
             let n = self.w_host.len() as u64 * 4;
             let pending = [
@@ -4808,11 +4829,9 @@ impl V17Engine {
     /// After the first micro-step, when the allocator's cache holds the
     /// step's whole working set, keep the attention output of as many GQA
     /// layers as the free memory allows (24 MiB per layer at batch 2 x 2048),
-    /// leaving `CROWDGPT_ATTN_KEEP_MARGIN_MB` (default 256) free. The cached
-    /// blocks already hold the steady-state working set, so the driver's free
-    /// memory is what remains (an allocation that misses still releases the
-    /// cache and retries). Their
-    /// backward then skips recomputing the attention. CROWDGPT_ATTN_KEEP=0
+    /// leaving `CROWDGPT_ATTN_KEEP_MARGIN_MB` (default 256) free beyond the
+    /// step's peak scratch (see `plan_budget`). Their backward then skips
+    /// recomputing the attention. CROWDGPT_ATTN_KEEP=0
     /// turns this off, =all keeps every layer regardless of memory.
     fn plan_attn_keep(&mut self) -> Result<()> {
         let mode = std::env::var("CROWDGPT_ATTN_KEEP").unwrap_or_default();
