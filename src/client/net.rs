@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::client::host;
 use crate::client::{
     Client, DEFAULT_SERVER, EXPECTED_WEIGHT_BYTES, ROUND_UPLOAD_RESERVE_MIN,
     STREAM_CONNECT_TIMEOUT, STREAM_READ_TIMEOUT, err_coordinator, log_info, log_warn,
@@ -69,23 +70,20 @@ fn sleep_secs(secs: f64) {
     }
 }
 
+/// Sleeps `secs` unless the heartbeat or a stop signal ends the wait first;
+/// returns whether to go on.
 pub fn interruptible_sleep(secs: f64, hb: Option<&Heartbeat>) -> bool {
-    let whole = secs.floor() as u64;
-    let frac = secs - whole as f64;
-    for _ in 0..whole {
-        if let Some(h) = hb
-            && h.should_stop()
-        {
+    let go_on = || !host::stop_requested() && !hb.is_some_and(|h| h.should_stop());
+    let end = std::time::Instant::now() + Duration::from_secs_f64(secs.max(0.0));
+    loop {
+        if !go_on() {
             return false;
         }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    if frac > 0.0 {
-        std::thread::sleep(Duration::from_secs_f64(frac));
-    }
-    match hb {
-        Some(h) => !h.should_stop(),
-        None => true,
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(200)));
     }
 }
 
@@ -391,7 +389,9 @@ pub fn wait_for_round(client: &Client, token: Option<&str>) -> Result<Option<Val
                     next_error_log = now + 30.0;
                 }
                 last_error = Some(key);
-                sleep_secs(10.0);
+                if !interruptible_sleep(10.0, None) {
+                    return Ok(None);
+                }
                 continue;
             }
         };
@@ -399,7 +399,9 @@ pub fn wait_for_round(client: &Client, token: Option<&str>) -> Result<Option<Val
             let st = match r.json() {
                 Some(v) => v,
                 None => {
-                    sleep_secs(10.0);
+                    if !interruptible_sleep(10.0, None) {
+                        return Ok(None);
+                    }
                     continue;
                 }
             };
@@ -424,7 +426,9 @@ pub fn wait_for_round(client: &Client, token: Option<&str>) -> Result<Option<Val
                     last_cutoff_round = Some(round_number);
                 }
             }
-            sleep_secs(30.0);
+            if !interruptible_sleep(30.0, None) {
+                return Ok(None);
+            }
         } else if r.status == 403 {
             let detail = r.detail();
             log_warn(&format!(
@@ -454,7 +458,9 @@ pub fn wait_for_round(client: &Client, token: Option<&str>) -> Result<Option<Val
                 next_error_log = now + 30.0;
             }
             last_error = Some(key);
-            sleep_secs(10.0);
+            if !interruptible_sleep(10.0, None) {
+                return Ok(None);
+            }
         }
     }
 }
@@ -1170,5 +1176,19 @@ impl Heartbeat {
             }
             std::thread::sleep(Duration::from_secs(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interruptible_sleep_waits_the_whole_time_when_nothing_stops() {
+        let start = std::time::Instant::now();
+        assert!(interruptible_sleep(0.45, None));
+        assert!(start.elapsed() >= Duration::from_millis(450));
+        assert!(interruptible_sleep(0.0, None));
+        assert!(interruptible_sleep(-1.0, None));
     }
 }

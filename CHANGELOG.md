@@ -10,6 +10,31 @@ Add a line under **Unreleased** with each pull request.
 
 ## Unreleased
 
+### Added
+
+- **Runs under the CrowdGPT client's Burn launcher**
+  ([#20](https://github.com/jpmlima/crowdgpt-rs/pull/20)).
+  - **What changed:**
+    - A leading `run` is dropped, `--device cuda|rocm|metal` picks the
+      backend unless `CROWDGPT_BACKEND` is set, and `--no-tui` and
+      `--layout` are accepted and ignored. `--device vulkan` exits with an
+      error.
+    - A `[status] waiting|downloading|preparing|training|uploading` line
+      at each phase. The training line is now
+      `[train] step N/M loss=X tps=N left=Mm`, where M is the cohort's
+      step count or, for a solo task, the steps the deadline allows at the
+      pace so far.
+    - Between rounds the client logs `Round complete. Next round in 10s...`
+      or `Round failed (N in a row). Retrying in 10s...`.
+    - Ctrl+C or SIGTERM stops at the end of the micro-step, submits no
+      partial work, takes no new task and gives an upload or a wait 15 s
+      more. A second signal quits at once (exit 130).
+  - **Checked:** the client's line parser (`_LineParser` in
+    `crowdgpt/client/device/burn_backend.py` on CrowdGPT main) reads these
+    lines into the same states it reads from Burn: status, stats, upload in
+    flight, and the stop after the current task.
+  - **Not yet tried:** a whole round started by the client.
+
 ### Fixed
 
 - **v1.7 benchmark warms up twice by default**

@@ -103,6 +103,16 @@ struct Args {
     /// Disable Hugging Face weight downloads (force the coordinator stream)
     #[arg(long)]
     no_hf: bool,
+    /// Backend the CrowdGPT client picked: cuda, rocm or metal (sets
+    /// CROWDGPT_BACKEND unless that is already set)
+    #[arg(long, hide = true)]
+    device: Option<String>,
+    /// Accepted for the CrowdGPT client's Burn launcher; plain logs are the only mode
+    #[arg(long, hide = true)]
+    no_tui: bool,
+    /// Accepted for the CrowdGPT client's Burn launcher; memory is planned here
+    #[arg(long, hide = true)]
+    layout: Option<String>,
 
     // ------------------------------------------------------------------
     // Benchmark options (used with --bench)
@@ -192,7 +202,14 @@ fn round_to(x: f64, digits: i32) -> f64 {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let args = Args::parse_from(strip_run_subcommand(std::env::args_os().collect()));
+    if let Some(device) = args.device.as_deref()
+        && std::env::var_os("CROWDGPT_BACKEND").is_none()
+    {
+        let backend = backend_for_device(device).map_err(|e| anyhow!(e))?;
+        // SAFETY: set before any other thread starts; the backend reads it on open.
+        unsafe { std::env::set_var("CROWDGPT_BACKEND", backend) };
+    }
     if !args.bench {
         return run_volunteer_client(args);
     }
@@ -1149,4 +1166,88 @@ pub fn run_dn_test(dir: &Path, b: usize, t: usize) -> Result<()> {
     std::fs::write(dir.join("rust.bin"), bytes)?;
     println!("wrote {} floats", res.len());
     Ok(())
+}
+
+/// The CrowdGPT client starts Burn as `crowdgpt-burn run ...`, so a leading
+/// `run` is accepted and dropped.
+fn strip_run_subcommand(mut argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if argv.get(1).is_some_and(|a| a == "run") {
+        argv.remove(1);
+    }
+    argv
+}
+
+/// `CROWDGPT_BACKEND` value for the client's `--device` name.
+fn backend_for_device(device: &str) -> std::result::Result<&'static str, String> {
+    match device.trim().to_ascii_lowercase().as_str() {
+        "cuda" => Ok("cuda"),
+        "rocm" => Ok("rocm"),
+        "metal" => Ok("metal"),
+        "vulkan" => Err(
+            "crowdgpt-rs has no Vulkan backend. Pick a CUDA, ROCm or Metal backend in the client."
+                .into(),
+        ),
+        other => Err(format!(
+            "unknown --device {other:?} (expected cuda, rocm or metal)"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn argv(a: &[&str]) -> Vec<OsString> {
+        a.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn leading_run_is_dropped() {
+        assert_eq!(
+            strip_run_subcommand(argv(&["crowdgpt-rs", "run", "--server", "http://x"])),
+            argv(&["crowdgpt-rs", "--server", "http://x"])
+        );
+    }
+
+    #[test]
+    fn run_elsewhere_is_kept() {
+        let a = argv(&["crowdgpt-rs", "--server", "run"]);
+        assert_eq!(strip_run_subcommand(a.clone()), a);
+        let b = argv(&["crowdgpt-rs", "--bench"]);
+        assert_eq!(strip_run_subcommand(b.clone()), b);
+    }
+
+    #[test]
+    fn client_launcher_arguments_parse() {
+        let a = Args::try_parse_from(strip_run_subcommand(argv(&[
+            "crowdgpt-rs",
+            "run",
+            "--server",
+            "http://x",
+            "--no-tui",
+            "--device",
+            "cuda",
+            "--layout",
+            "head",
+            "--rounds",
+            "1",
+            "--vram-gb",
+            "9",
+            "--anon",
+        ])))
+        .expect("the client's arguments parse");
+        assert!(!a.bench && a.anon && a.no_tui);
+        assert_eq!(a.device.as_deref(), Some("cuda"));
+        assert_eq!(a.rounds, 1);
+    }
+
+    #[test]
+    fn devices_map_to_backends() {
+        assert_eq!(backend_for_device("cuda"), Ok("cuda"));
+        assert_eq!(backend_for_device("ROCm"), Ok("rocm"));
+        assert_eq!(backend_for_device("metal"), Ok("metal"));
+        let err = backend_for_device("vulkan").unwrap_err();
+        assert!(err.contains("Vulkan"), "{err}");
+    }
 }
