@@ -9,6 +9,8 @@
 
 mod backend;
 mod client;
+#[cfg(target_os = "linux")]
+mod cuda_libs;
 mod data;
 mod delta;
 mod dn;
@@ -202,6 +204,8 @@ fn round_to(x: f64, digits: i32) -> f64 {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    cuda_libs::reexec_with_venv_libs();
     let args = Args::parse_from(strip_run_subcommand(std::env::args_os().collect()));
     if let Some(device) = args.device.as_deref()
         && std::env::var_os("CROWDGPT_BACKEND").is_none()
