@@ -13,7 +13,8 @@ Add a line under **Unreleased** with each pull request.
 ### Added
 
 - **Binaries on the rs-latest release**
-  ([#22](https://github.com/jpmlima/crowdgpt-rs/pull/22)).
+  ([#22](https://github.com/jpmlima/crowdgpt-rs/pull/22),
+  [#23](https://github.com/jpmlima/crowdgpt-rs/pull/23)).
   Each change to the code on `main` builds `crowdgpt-rs-linux-x86_64` and
   `crowdgpt-rs-macos-aarch64` on GitHub Actions and publishes them on the
   [rs-latest](https://github.com/jpmlima/crowdgpt-rs/releases/tag/rs-latest)
