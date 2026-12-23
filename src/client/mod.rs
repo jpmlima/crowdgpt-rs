@@ -35,6 +35,13 @@ pub const MAX_SEQ_LEN: usize = 2048;
 pub const MAX_SEQ_LEN_V17: usize = 4096;
 pub const MODEL_VERSIONS: &str = "v1.6,v1.7";
 pub const DELTANET_KERNEL: &str = "torch";
+/// Which program sends the requests. `X-Client-Version` stays the level of the
+/// Python client protocol this one follows.
+pub const ENGINE: &str = concat!("crowdgpt-rs/", env!("CARGO_PKG_VERSION"));
+
+pub(crate) fn engine_header() -> (String, String) {
+    ("X-Client-Engine".into(), ENGINE.into())
+}
 
 pub const EXPECTED_MODEL_BYTES: usize = crate::params::EXPECTED_MODEL_NUMEL * 2;
 pub const EXPECTED_ENGRAM_BYTES: usize = crate::params::EXPECTED_ENGRAM_NUMEL * 2;
@@ -598,6 +605,7 @@ impl Client {
             ("X-Client-Version".into(), CLIENT_VERSION.into()),
             ("X-Client-Model-Versions".into(), MODEL_VERSIONS.into()),
             ("X-Client-DeltaNet-Kernel".into(), DELTANET_KERNEL.into()),
+            engine_header(),
         ];
         if let Some(tps) = self.reported_tokens_per_sec() {
             h.push(("X-Client-Tokens-Per-Sec".into(), format!("{tps:.0}")));
@@ -623,6 +631,7 @@ impl Client {
         h.push(("X-Client-Engram-Codec".into(), "q4".into()));
         h.push(("X-Client-Model-Versions".into(), MODEL_VERSIONS.into()));
         h.push(("X-Client-DeltaNet-Kernel".into(), DELTANET_KERNEL.into()));
+        h.push(engine_header());
         h
     }
 }
@@ -1050,4 +1059,22 @@ pub(crate) fn sorted_json_obj(v: &Value) -> BTreeMap<String, Value> {
     v.as_object()
         .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_header_names_crowdgpt_rs_and_its_version() {
+        let (name, value) = engine_header();
+        assert_eq!(name, "X-Client-Engine");
+        assert_eq!(value, format!("crowdgpt-rs/{}", env!("CARGO_PKG_VERSION")));
+        // What the coordinator keeps: lowercase letters, digits and ._/-
+        assert!(
+            value
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._/-".contains(c))
+        );
+    }
 }
