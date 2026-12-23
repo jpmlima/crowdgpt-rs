@@ -12,6 +12,24 @@ Add a line under **Unreleased** with each pull request.
 
 ### Performance
 
+- **v1.7 DeltaNet chunk recurrence in one kernel per layer**
+  ([#17](https://github.com/jpmlima/crowdgpt-rs/pull/17)).
+  - **What changed:** the batched DeltaNet path walks the state recurrence
+    in one kernel per layer, forward (`k_dn_recur_fwd`) and backward
+    (`k_dn_recur_bwd`). Before, each chunk took four small batched GEMMs
+    and a state update, about 5,300 launches per micro-step. Each thread
+    block keeps 32 value columns of one head's state in shared memory for
+    the whole sequence. `CROWDGPT_DN_FUSED=0` restores the old path; the
+    benchmark JSON reports `config.deltanetFused`.
+  - **Values:** same maths, summed in a different order. Against the
+    PyTorch DeltaNet the error is the same as the old path's (relative
+    max ≤ 3e-6 at T = 2048); gradients match main within fp32 noise.
+  - **Scope:** CUDA and ROCm, fp32 and bf16 (the recurrence is fp32 in
+    both), chunk 64 and head dim 96. Metal and the streamed path are
+    unchanged.
+  - **Results** (fp32, batch 2): recurrence 91 → 52 ms of GPU time per
+    micro-step; micro-step 3859 → 3789 ms (−1.8%).
+
 - **v1.7 bf16 rounds fewer tensors in separate passes**
   ([#16](https://github.com/jpmlima/crowdgpt-rs/pull/16)).
   - **What changed:** the MLP gate and up outputs are rounded by SwiGLU
