@@ -12,6 +12,13 @@ Add a line under **Unreleased** with each pull request.
 
 ### Added
 
+- **Requests name the program**
+  ([#21](https://github.com/jpmlima/crowdgpt-rs/pull/21)).
+  Every request to the coordinator carries
+  `X-Client-Engine: crowdgpt-rs/<version>`, so the coordinator can tell
+  crowdgpt-rs from the Python client. `X-Client-Version` keeps the Python
+  client protocol level crowdgpt-rs follows.
+
 - **Runs under the CrowdGPT client's Burn launcher**
   ([#20](https://github.com/jpmlima/crowdgpt-rs/pull/20)).
   - **What changed:**
