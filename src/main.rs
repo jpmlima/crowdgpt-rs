@@ -110,8 +110,10 @@ struct Args {
     /// Timed micro-steps
     #[arg(long, default_value_t = 4)]
     steps: usize,
-    /// Untimed micro-steps before the timed run (followed by one window end)
-    #[arg(long, default_value_t = 1)]
+    /// Untimed micro-steps before the timed run (followed by one window end).
+    /// With --v17 the first one plans the memory keeps, which take blocks out
+    /// of the allocator cache, and the second one refills it.
+    #[arg(long, default_value_t = 2)]
     warmup: usize,
     /// Micro-batch size
     #[arg(long, default_value_t = 2)]

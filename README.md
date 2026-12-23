@@ -139,7 +139,10 @@ Profiling tools:
 - `CROWDGPT_V17_PROF=1` prints the time per phase;
 - the v1.7 benchmark prints allocations, cache misses and blocks freed per
   micro-step. Misses and frees should be close to 0 once the cache has warmed
-  up.
+  up, which takes two warm-up micro-steps (the default). The keeps planned
+  after the first one take blocks out of the cache, so the next micro-step
+  allocates its scratch again. With `--warmup 1` those allocations land in
+  the timed run and show up as a few misses per micro-step.
 
 ## Testing and build
 
@@ -278,7 +281,7 @@ anything but `0`, `false`, `no`, `off` or empty:
 ./run.sh --bench --steps 4 --warmup 1 --batch 2 --seq 2048 --out /tmp/bench.json
 ./run.sh --bench --dtype fp32 --steps 4 --batch 2 --seq 2048
 ./run.sh --bench --dtype bf16 --steps 4 --batch 2 --seq 2048
-./run.sh --bench --v17 --steps 4 --warmup 1 --batch 2 --seq 2048
+./run.sh --bench --v17 --steps 4 --warmup 2 --batch 2 --seq 2048
 ```
 
 By default it picks the newest `model__*.safetensors` and
