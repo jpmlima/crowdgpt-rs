@@ -10,8 +10,9 @@ use cudarc::cublas::sys as blas_sys;
 use cudarc::driver::sys as cu_sys;
 use cudarc::driver::{CudaContext, CudaFunction};
 use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use super::{Arg, Backend, BackendKind, Buf};
@@ -133,33 +134,84 @@ struct KProf {
 
 /// Caching allocator. `cuMemFree` synchronizes the whole device, so freeing the
 /// per-call scratch of every backward stalls the CPU behind the GPU hundreds of
-/// times per step. Freed blocks go back to a free list keyed by size and the
-/// next allocation of that size reuses them. Every kernel and copy runs on the
-/// one stream, so a block freed after its last use was enqueued is safe to hand
-/// to the next work enqueued on that stream. When `cuMemAlloc` fails, the cache
-/// is released and the allocation retried, so peak usage never exceeds what the
-/// driver could give without the cache.
+/// times per step. Freed blocks go back to a free list keyed by size, and an
+/// allocation reuses the smallest free block at most 1/8 larger than it (the
+/// step allocates many sizes a few percent apart). Every kernel and copy runs
+/// on the one stream, so a block freed after its last use was enqueued is safe
+/// to hand to the next work enqueued on that stream. When `cuMemAlloc` fails,
+/// a cached block up to twice the size is used as it is, or else cached
+/// blocks are freed until the allocation fits, so peak usage never exceeds
+/// what the driver could give without the cache.
 #[derive(Default)]
 struct BlockCache {
     /// Live blocks: device pointer -> size in bytes.
     live: HashMap<u64, usize>,
-    /// Free blocks by size.
-    free: HashMap<usize, Vec<u64>>,
+    /// Free blocks by size (no empty lists).
+    free: BTreeMap<usize, Vec<u64>>,
     cached_bytes: usize,
     /// Sum of live block sizes, and the high-water mark of live + cached
     /// (what PyTorch reports as reserved memory).
     live_bytes: usize,
     peak_reserved: usize,
+    /// High-water mark of `live_bytes` since the last reset.
+    peak_live: usize,
     disabled: bool,
 }
 
 impl BlockCache {
+    /// Free cached blocks until `alloc` succeeds: first the smallest one that
+    /// alone is large enough for `bytes`, then the largest ones. Freeing only
+    /// what the allocation needs keeps the rest of the cache: releasing all of
+    /// it made every later allocation of the step miss, so that with memory
+    /// planned up to a small margin each micro-step released it again (each
+    /// `cuMemFree` also synchronizes the device). Returns whether `alloc`
+    /// succeeded.
+    fn release_for(&mut self, bytes: usize, mut alloc: impl FnMut() -> bool) -> bool {
+        // Largest first, with the smallest one >= bytes moved to the front.
+        let mut sizes: Vec<usize> = self.free.keys().rev().copied().collect();
+        if let Some(i) = sizes.iter().rposition(|&s| s >= bytes) {
+            let s = sizes.remove(i);
+            sizes.insert(0, s);
+        }
+        for s in sizes {
+            while let Some(p) = self.take(s) {
+                unsafe {
+                    let _ = cu_sys::cuMemFree_v2(p as cu_sys::CUdeviceptr);
+                }
+                super::DRIVER_FREES.fetch_add(1, Ordering::Relaxed);
+                if alloc() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Take a free block of exactly `size` bytes out of the cache.
+    fn take(&mut self, size: usize) -> Option<u64> {
+        let v = self.free.get_mut(&size)?;
+        let p = v.pop()?;
+        if v.is_empty() {
+            self.free.remove(&size);
+        }
+        self.cached_bytes -= size;
+        Some(p)
+    }
+
+    /// Take the smallest free block of `bytes` up to `max` bytes, with its
+    /// size.
+    fn take_fit(&mut self, bytes: usize, max: usize) -> Option<(u64, usize)> {
+        let size = *self.free.range(bytes..=max).next()?.0;
+        self.take(size).map(|p| (p, size))
+    }
+
     fn release_all(&mut self) {
-        for (_, ptrs) in self.free.drain() {
+        for (_, ptrs) in std::mem::take(&mut self.free) {
             for p in ptrs {
                 unsafe {
                     let _ = cu_sys::cuMemFree_v2(p as cu_sys::CUdeviceptr);
                 }
+                super::DRIVER_FREES.fetch_add(1, Ordering::Relaxed);
             }
         }
         self.cached_bytes = 0;
@@ -371,28 +423,35 @@ impl CudaBackend {
     fn raw_alloc(&self, bytes: usize) -> Result<u64> {
         let bytes = bytes.max(4).div_ceil(512) * 512;
         let mut pool = self.pool.lock().unwrap();
-        let reused = pool.free.get_mut(&bytes).and_then(|v| v.pop());
-        let dptr = match reused {
-            Some(p) => {
-                pool.cached_bytes -= bytes;
-                p
-            }
-            None => {
+        let (dptr, bytes) = match pool.take_fit(bytes, bytes + bytes / 8) {
+            Some(hit) => hit,
+            None => 'miss: {
                 self.ctx.bind_to_thread().ok();
                 let mut dptr: cu_sys::CUdeviceptr = 0;
                 let mut r = unsafe { cu_sys::cuMemAlloc_v2(&mut dptr, bytes) };
                 if r != cu_sys::CUresult::CUDA_SUCCESS && pool.cached_bytes > 0 {
-                    pool.release_all();
-                    r = unsafe { cu_sys::cuMemAlloc_v2(&mut dptr, bytes) };
+                    // Out of memory: a cached block up to twice the size is
+                    // used as it is rather than freed for a smaller one, so
+                    // that two sizes needed at different times stop trading
+                    // places in the cache (each cuMemFree syncs the device).
+                    if let Some(hit) = pool.take_fit(bytes, 2 * bytes) {
+                        break 'miss hit;
+                    }
+                    pool.release_for(bytes, || {
+                        r = unsafe { cu_sys::cuMemAlloc_v2(&mut dptr, bytes) };
+                        r == cu_sys::CUresult::CUDA_SUCCESS
+                    });
                 }
                 if r != cu_sys::CUresult::CUDA_SUCCESS {
                     return Err(anyhow!("cuMemAlloc_v2({bytes}): {r:?}"));
                 }
-                dptr as u64
+                super::DRIVER_ALLOCS.fetch_add(1, Ordering::Relaxed);
+                (dptr as u64, bytes)
             }
         };
         pool.live.insert(dptr, bytes);
         pool.live_bytes += bytes;
+        pool.peak_live = pool.peak_live.max(pool.live_bytes);
         pool.peak_reserved = pool.peak_reserved.max(pool.live_bytes + pool.cached_bytes);
         Ok(dptr)
     }
@@ -1346,6 +1405,7 @@ impl Backend for CudaBackend {
             if r != cu_sys::CUresult::CUDA_SUCCESS {
                 return Err(anyhow!("cuMemFree_v2: {r:?}"));
             }
+            super::DRIVER_FREES.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -1357,6 +1417,17 @@ impl Backend for CudaBackend {
     fn reset_peak_reserved(&self) {
         if let Ok(mut p) = self.pool.lock() {
             p.peak_reserved = p.live_bytes + p.cached_bytes;
+        }
+    }
+
+    fn live_bytes(&self) -> Option<(u64, u64)> {
+        let p = self.pool.lock().ok()?;
+        (!p.disabled).then_some((p.live_bytes as u64, p.peak_live as u64))
+    }
+
+    fn reset_peak_live(&self) {
+        if let Ok(mut p) = self.pool.lock() {
+            p.peak_live = p.live_bytes;
         }
     }
 

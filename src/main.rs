@@ -906,6 +906,8 @@ fn run_bench_v17(args: Args) -> Result<()> {
     let t0 = Instant::now();
     let a0 = backend::ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     let b0 = backend::ALLOC_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let da0 = backend::DRIVER_ALLOCS.load(std::sync::atomic::Ordering::Relaxed);
+    let df0 = backend::DRIVER_FREES.load(std::sync::atomic::Ordering::Relaxed);
     let mut losses = Vec::new();
     for _ in 0..args.steps {
         fill(&mut eng, &mut x, &mut y);
@@ -918,7 +920,14 @@ fn run_bench_v17(args: Args) -> Result<()> {
     let alloc_mb = (backend::ALLOC_BYTES.load(std::sync::atomic::Ordering::Relaxed) - b0) as f64
         / args.steps.max(1) as f64
         / 1048576.0;
-    eprintln!("allocations per micro-step: {n_alloc} ({alloc_mb:.0} MiB)");
+    let per = |c: &std::sync::atomic::AtomicU64, c0: u64| {
+        (c.load(std::sync::atomic::Ordering::Relaxed) - c0) as f64 / args.steps.max(1) as f64
+    };
+    eprintln!(
+        "allocations per micro-step: {n_alloc} ({alloc_mb:.0} MiB); cache misses {:.1}, blocks freed {:.1}",
+        per(&backend::DRIVER_ALLOCS, da0),
+        per(&backend::DRIVER_FREES, df0)
+    );
     eng.gpu
         .kprof_report("micro-step", args.steps, micro * args.steps as f64);
     if !eng.prof.acc.is_empty() {
