@@ -1952,6 +1952,220 @@ extern "C" __global__ void k_dn_state_update_strided(float* out, const float* gs
         out[p] = gs_o[p] + prev[p] * cdecay[(long long)b * cstride];
     }
 }
+// ---------------------------------------------------------------------------
+// DeltaNet chunk recurrence, fused (batched path, CS = 64, HD = 96).
+//
+// The state S of a head is HD x HD (key dim x value dim). Its value columns
+// evolve independently, so block (g, h) owns columns g*DNR_CW .. +DNR_CW of
+// head h and walks all chunks itself, with its slice of S in shared memory,
+// instead of five launches per chunk. Head-major chunk layout, row-major:
+// chunk c of head h is entry m = h * nc + c of
+//   states, dstates [M, HD, HD]; uadj, o, d_o, duadj, wm, qs, kdec [M, CS, HD];
+//   qkc [M, CS, CS]; cdec [M].
+// Thread (r = tid / 32, j = tid % 32): every lane of a warp shares r, so reads
+// of the staged CS x HD matrix are broadcasts and reads of S / U by j are
+// conflict-free.
+// ---------------------------------------------------------------------------
+#define DNR_CS 64
+#define DNR_HD 96
+#define DNR_CW 32
+#define DNR_T 256
+
+__device__ __forceinline__ void dnr_stage(float* dst, const float* __restrict__ src, int n) {
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    for (int i = threadIdx.x; i < (n >> 2); i += DNR_T) d4[i] = s4[i];
+}
+
+// Forward: for each chunk c, states[c] = S; u_adj = u - W S (in place in
+// uadj); o = qs S + qkc u_adj; S = kdec^T u_adj + S * cdec.
+extern "C" __global__ void __launch_bounds__(DNR_T) k_dn_recur_fwd(
+    float* __restrict__ states, float* __restrict__ uadj, float* __restrict__ o,
+    const float* __restrict__ wm, const float* __restrict__ qs, const float* __restrict__ qkc,
+    const float* __restrict__ kdec, const float* __restrict__ cdec, int nc) {
+    __shared__ float4 m4[DNR_CS * DNR_HD / 4];
+    __shared__ float S[DNR_HD][DNR_CW];
+    __shared__ float U[DNR_CS][DNR_CW];
+    float* M = reinterpret_cast<float*>(m4);
+    const int tid = threadIdx.x, j = tid % DNR_CW, r = tid / DNR_CW;
+    const int h = blockIdx.y, j0 = blockIdx.x * DNR_CW;
+    for (int i = tid; i < DNR_HD * DNR_CW; i += DNR_T) S[i / DNR_CW][i % DNR_CW] = 0.f;
+    __syncthreads();
+    for (int c = 0; c < nc; ++c) {
+        const long long mc = (long long)h * nc + c;
+        const long long vb = mc * (DNR_CS * DNR_HD);
+        float* st = states + mc * (DNR_HD * DNR_HD);
+        for (int i = tid; i < DNR_HD * DNR_CW; i += DNR_T)
+            st[(i / DNR_CW) * DNR_HD + j0 + i % DNR_CW] = S[i / DNR_CW][i % DNR_CW];
+        // u_adj = u - W S; rows r*8 .. r*8+7, column j.
+        dnr_stage(M, wm + vb, DNR_CS * DNR_HD);
+        __syncthreads();
+        float acc[8];
+#pragma unroll
+        for (int a = 0; a < 8; ++a) acc[a] = 0.f;
+        for (int k = 0; k < DNR_HD; k += 4) {
+            const float s0 = S[k][j], s1 = S[k + 1][j], s2 = S[k + 2][j], s3 = S[k + 3][j];
+#pragma unroll
+            for (int a = 0; a < 8; ++a) {
+                const float4 w = *reinterpret_cast<const float4*>(&M[(r * 8 + a) * DNR_HD + k]);
+                acc[a] = fmaf(w.x, s0, fmaf(w.y, s1, fmaf(w.z, s2, fmaf(w.w, s3, acc[a]))));
+            }
+        }
+#pragma unroll
+        for (int a = 0; a < 8; ++a) {
+            const int t = r * 8 + a;
+            const long long p = vb + (long long)t * DNR_HD + j0 + j;
+            const float u = uadj[p] - acc[a];
+            uadj[p] = u;
+            U[t][j] = u;
+        }
+        __syncthreads();
+        // o = qs S + qkc u_adj
+        dnr_stage(M, qs + vb, DNR_CS * DNR_HD);
+        __syncthreads();
+#pragma unroll
+        for (int a = 0; a < 8; ++a) acc[a] = 0.f;
+        for (int k = 0; k < DNR_HD; k += 4) {
+            const float s0 = S[k][j], s1 = S[k + 1][j], s2 = S[k + 2][j], s3 = S[k + 3][j];
+#pragma unroll
+            for (int a = 0; a < 8; ++a) {
+                const float4 w = *reinterpret_cast<const float4*>(&M[(r * 8 + a) * DNR_HD + k]);
+                acc[a] = fmaf(w.x, s0, fmaf(w.y, s1, fmaf(w.z, s2, fmaf(w.w, s3, acc[a]))));
+            }
+        }
+        __syncthreads();
+        dnr_stage(M, qkc + mc * (DNR_CS * DNR_CS), DNR_CS * DNR_CS);
+        __syncthreads();
+        for (int k = 0; k < DNR_CS; k += 4) {
+            const float u0 = U[k][j], u1 = U[k + 1][j], u2 = U[k + 2][j], u3 = U[k + 3][j];
+#pragma unroll
+            for (int a = 0; a < 8; ++a) {
+                const float4 w = *reinterpret_cast<const float4*>(&M[(r * 8 + a) * DNR_CS + k]);
+                acc[a] = fmaf(w.x, u0, fmaf(w.y, u1, fmaf(w.z, u2, fmaf(w.w, u3, acc[a]))));
+            }
+        }
+#pragma unroll
+        for (int a = 0; a < 8; ++a) o[vb + (long long)(r * 8 + a) * DNR_HD + j0 + j] = acc[a];
+        if (c + 1 == nc) break;
+        __syncthreads();
+        // S = kdec^T u_adj + S * cdec; rows k = r*12 .. r*12+11.
+        dnr_stage(M, kdec + vb, DNR_CS * DNR_HD);
+        __syncthreads();
+        float sa[12];
+#pragma unroll
+        for (int b = 0; b < 12; ++b) sa[b] = 0.f;
+        for (int t = 0; t < DNR_CS; ++t) {
+            const float u = U[t][j];
+            const float4* row = reinterpret_cast<const float4*>(&M[t * DNR_HD + r * 12]);
+            const float4 w0 = row[0], w1 = row[1], w2 = row[2];
+            sa[0] = fmaf(w0.x, u, sa[0]); sa[1] = fmaf(w0.y, u, sa[1]);
+            sa[2] = fmaf(w0.z, u, sa[2]); sa[3] = fmaf(w0.w, u, sa[3]);
+            sa[4] = fmaf(w1.x, u, sa[4]); sa[5] = fmaf(w1.y, u, sa[5]);
+            sa[6] = fmaf(w1.z, u, sa[6]); sa[7] = fmaf(w1.w, u, sa[7]);
+            sa[8] = fmaf(w2.x, u, sa[8]); sa[9] = fmaf(w2.y, u, sa[9]);
+            sa[10] = fmaf(w2.z, u, sa[10]); sa[11] = fmaf(w2.w, u, sa[11]);
+        }
+        const float cd = cdec[mc];
+#pragma unroll
+        for (int b = 0; b < 12; ++b) S[r * 12 + b][j] = sa[b] + S[r * 12 + b][j] * cd;
+        __syncthreads();
+    }
+}
+
+// Backward: dS = gradient of the state after chunk c (0 after the last), and
+// for c = nc-1 .. 0: dstates[c] = dS; du_adj = qkc^T dO + kdec dS (into
+// duadj); dS = qs^T dO - W^T du_adj + dS * cdec (for c > 0).
+extern "C" __global__ void __launch_bounds__(DNR_T) k_dn_recur_bwd(
+    float* __restrict__ dstates, float* __restrict__ duadj, const float* __restrict__ d_o,
+    const float* __restrict__ wm, const float* __restrict__ qs, const float* __restrict__ qkc,
+    const float* __restrict__ kdec, const float* __restrict__ cdec, int nc) {
+    __shared__ float4 m4[DNR_CS * DNR_HD / 4];
+    __shared__ float D[DNR_HD][DNR_CW];
+    __shared__ float U[DNR_CS][DNR_CW];
+    float* M = reinterpret_cast<float*>(m4);
+    const int tid = threadIdx.x, j = tid % DNR_CW, r = tid / DNR_CW;
+    const int h = blockIdx.y, j0 = blockIdx.x * DNR_CW;
+    for (int i = tid; i < DNR_HD * DNR_CW; i += DNR_T) D[i / DNR_CW][i % DNR_CW] = 0.f;
+    __syncthreads();
+    for (int c = nc - 1; c >= 0; --c) {
+        const long long mc = (long long)h * nc + c;
+        const long long vb = mc * (DNR_CS * DNR_HD);
+        const float* dob = d_o + vb + j0 + j;
+        float* st = dstates + mc * (DNR_HD * DNR_HD);
+        for (int i = tid; i < DNR_HD * DNR_CW; i += DNR_T)
+            st[(i / DNR_CW) * DNR_HD + j0 + i % DNR_CW] = D[i / DNR_CW][i % DNR_CW];
+        // du_adj = qkc^T dO + kdec dS; rows r*8 .. r*8+7.
+        dnr_stage(M, qkc + mc * (DNR_CS * DNR_CS), DNR_CS * DNR_CS);
+        __syncthreads();
+        float acc[8];
+#pragma unroll
+        for (int a = 0; a < 8; ++a) acc[a] = 0.f;
+        for (int t = 0; t < DNR_CS; ++t) {
+            const float g = dob[(long long)t * DNR_HD];
+            const float4* row = reinterpret_cast<const float4*>(&M[t * DNR_CS + r * 8]);
+            const float4 w0 = row[0], w1 = row[1];
+            acc[0] = fmaf(w0.x, g, acc[0]); acc[1] = fmaf(w0.y, g, acc[1]);
+            acc[2] = fmaf(w0.z, g, acc[2]); acc[3] = fmaf(w0.w, g, acc[3]);
+            acc[4] = fmaf(w1.x, g, acc[4]); acc[5] = fmaf(w1.y, g, acc[5]);
+            acc[6] = fmaf(w1.z, g, acc[6]); acc[7] = fmaf(w1.w, g, acc[7]);
+        }
+        __syncthreads();
+        dnr_stage(M, kdec + vb, DNR_CS * DNR_HD);
+        __syncthreads();
+        for (int k = 0; k < DNR_HD; k += 4) {
+            const float s0 = D[k][j], s1 = D[k + 1][j], s2 = D[k + 2][j], s3 = D[k + 3][j];
+#pragma unroll
+            for (int a = 0; a < 8; ++a) {
+                const float4 w = *reinterpret_cast<const float4*>(&M[(r * 8 + a) * DNR_HD + k]);
+                acc[a] = fmaf(w.x, s0, fmaf(w.y, s1, fmaf(w.z, s2, fmaf(w.w, s3, acc[a]))));
+            }
+        }
+#pragma unroll
+        for (int a = 0; a < 8; ++a) {
+            const int t = r * 8 + a;
+            duadj[vb + (long long)t * DNR_HD + j0 + j] = acc[a];
+            U[t][j] = acc[a];
+        }
+        if (c == 0) break;
+        __syncthreads();
+        // dS = qs^T dO - W^T du_adj + dS * cdec; rows k = r*12 .. r*12+11.
+        dnr_stage(M, qs + vb, DNR_CS * DNR_HD);
+        __syncthreads();
+        float sa[12];
+#pragma unroll
+        for (int b = 0; b < 12; ++b) sa[b] = 0.f;
+        for (int t = 0; t < DNR_CS; ++t) {
+            const float g = dob[(long long)t * DNR_HD];
+            const float4* row = reinterpret_cast<const float4*>(&M[t * DNR_HD + r * 12]);
+            const float4 w0 = row[0], w1 = row[1], w2 = row[2];
+            sa[0] = fmaf(w0.x, g, sa[0]); sa[1] = fmaf(w0.y, g, sa[1]);
+            sa[2] = fmaf(w0.z, g, sa[2]); sa[3] = fmaf(w0.w, g, sa[3]);
+            sa[4] = fmaf(w1.x, g, sa[4]); sa[5] = fmaf(w1.y, g, sa[5]);
+            sa[6] = fmaf(w1.z, g, sa[6]); sa[7] = fmaf(w1.w, g, sa[7]);
+            sa[8] = fmaf(w2.x, g, sa[8]); sa[9] = fmaf(w2.y, g, sa[9]);
+            sa[10] = fmaf(w2.z, g, sa[10]); sa[11] = fmaf(w2.w, g, sa[11]);
+        }
+        __syncthreads();
+        dnr_stage(M, wm + vb, DNR_CS * DNR_HD);
+        __syncthreads();
+        for (int t = 0; t < DNR_CS; ++t) {
+            const float u = U[t][j];
+            const float4* row = reinterpret_cast<const float4*>(&M[t * DNR_HD + r * 12]);
+            const float4 w0 = row[0], w1 = row[1], w2 = row[2];
+            sa[0] = fmaf(-w0.x, u, sa[0]); sa[1] = fmaf(-w0.y, u, sa[1]);
+            sa[2] = fmaf(-w0.z, u, sa[2]); sa[3] = fmaf(-w0.w, u, sa[3]);
+            sa[4] = fmaf(-w1.x, u, sa[4]); sa[5] = fmaf(-w1.y, u, sa[5]);
+            sa[6] = fmaf(-w1.z, u, sa[6]); sa[7] = fmaf(-w1.w, u, sa[7]);
+            sa[8] = fmaf(-w2.x, u, sa[8]); sa[9] = fmaf(-w2.y, u, sa[9]);
+            sa[10] = fmaf(-w2.z, u, sa[10]); sa[11] = fmaf(-w2.w, u, sa[11]);
+        }
+        const float cd = cdec[mc];
+#pragma unroll
+        for (int b = 0; b < 12; ++b) D[r * 12 + b][j] = sa[b] + D[r * 12 + b][j] * cd;
+        __syncthreads();
+    }
+}
+
 // out[b, i] = gs_o[b,i] + gs_prev[b,i] * cdecay[b]
 extern "C" __global__ void k_dn_state_update(float* out, const float* gs_o, const float* gs_prev,
                                              const float* cdecay, int batch, int hd2) {

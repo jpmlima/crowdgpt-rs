@@ -26,6 +26,10 @@ pub struct DnScratch {
     pub nt_hh: usize,
     /// T % CS == 0: the batched all-chunks path is used.
     pub aligned: bool,
+    /// Batched path with the fused recurrence kernels (`k_dn_recur_fwd` /
+    /// `k_dn_recur_bwd`, CS = 64 and HD = 96 only) instead of five small
+    /// launches per chunk. `CROWDGPT_DN_FUSED=0` turns it off.
+    pub fused: bool,
     /// Batched path: gradient of the state after each chunk, `[BH, nchunk, HD, HD]`.
     pub dstates: Buf,
     /// Batched path: chunk-layout gradients `[BH*nchunk, CS]` and `d(k_decay)`.
@@ -151,6 +155,13 @@ impl DnScratch {
         let rows = mb * cs;
         Ok(Self {
             aligned,
+            fused: aligned
+                && cs == 64
+                && hd == 96
+                && dev.has_kernel("k_dn_recur_fwd")
+                && dev.has_kernel("k_dn_recur_bwd")
+                && (std::env::var_os("CROWDGPT_DN_FUSED").is_none()
+                    || crate::env_flag("CROWDGPT_DN_FUSED")),
             dstates: dev.alloc(if aligned { st * nchunk } else { 1 })?,
             dgcum: dev.alloc(if aligned { rows } else { 1 })?,
             dbt: dev.alloc(if aligned { rows } else { 1 })?,
@@ -1622,6 +1633,25 @@ fn forward_batched(dev: &Device, s: &mut DnScratch) -> Result<()> {
             i32a(cs as i32),
         ],
     )?;
+    if s.fused {
+        // One block per (32 value columns, head) walks every chunk.
+        return dev.launch(
+            "k_dn_recur_fwd",
+            ((hd / 32) as u32, bh as u32, 1),
+            (256, 1, 1),
+            &[
+                Arg::buf(&s.states),
+                Arg::buf(&s.uadj),
+                Arg::buf(&s.o_raw),
+                Arg::buf(&s.wm),
+                Arg::buf(&s.qs),
+                Arg::buf(&s.qkc),
+                Arg::buf(&s.kdec),
+                Arg::buf(&s.cdec),
+                i32a(nc as i32),
+            ],
+        );
+    }
     // Sequential state recurrence. Per-head strides between chunk c of head h
     // and of head h+1: nc*CS*HD (vectors), nc*CS*CS (matrices), nc*HD*HD (states).
     let (bv, bm, bs_) = (nc * sv, nc * smat, nc * hd2);
@@ -1672,33 +1702,52 @@ fn backward_batched(dev: &Device, s: &mut DnScratch, d_la_tok: &Buf, d_bt_tok: &
     let (bv, bm, bs_) = (nc * sv, nc * smat, nc * hd2);
     let d_o = s.d_oraw.clone(); // head-major = chunk layout
     // dstates[h, c] = dL/d(state after chunk c); zero for the last chunk.
-    k_zero(dev, &s.dstates, nst)?;
-    for c in (0..nc).rev() {
-        let ds_c = s.dstates.slice(c * hd2..nst);
-        let qkc_c = s.qkc.slice(c * smat..cm);
-        let do_c = d_o.slice(c * sv..cv);
-        let du_c = s.duadj.slice(c * sv..cv);
-        let kd_c = s.kdec.slice(c * sv..cv);
-        // du_adj_c = qkc_c^T @ dO_c + k_decay_c @ dS_c
-        bgemm_tn(
-            dev, bh, cs, hd, cs, 1.0, &qkc_c, bm, &do_c, bv, 0.0, &du_c, bv,
+    if s.fused {
+        dev.launch(
+            "k_dn_recur_bwd",
+            ((hd / 32) as u32, bh as u32, 1),
+            (256, 1, 1),
+            &[
+                Arg::buf(&s.dstates),
+                Arg::buf(&s.duadj),
+                Arg::buf(&d_o),
+                Arg::buf(&s.wm),
+                Arg::buf(&s.qs),
+                Arg::buf(&s.qkc),
+                Arg::buf(&s.kdec),
+                Arg::buf(&s.cdec),
+                i32a(nc as i32),
+            ],
         )?;
-        bgemm_nn(
-            dev, bh, cs, hd, hd, 1.0, &kd_c, bv, &ds_c, bs_, 1.0, &du_c, bv,
-        )?;
-        if c > 0 {
-            // dS_{c-1} = dS_c * cdec_c + qs_c^T @ dO_c - W_c^T @ du_adj_c
-            let ds_p = s.dstates.slice((c - 1) * hd2..nst);
-            let qs_c = s.qs.slice(c * sv..cv);
-            let wm_c = s.wm.slice(c * sv..cv);
+    } else {
+        k_zero(dev, &s.dstates, nst)?;
+        for c in (0..nc).rev() {
+            let ds_c = s.dstates.slice(c * hd2..nst);
+            let qkc_c = s.qkc.slice(c * smat..cm);
+            let do_c = d_o.slice(c * sv..cv);
+            let du_c = s.duadj.slice(c * sv..cv);
+            let kd_c = s.kdec.slice(c * sv..cv);
+            // du_adj_c = qkc_c^T @ dO_c + k_decay_c @ dS_c
             bgemm_tn(
-                dev, bh, hd, hd, cs, 1.0, &qs_c, bv, &do_c, bv, 0.0, &ds_p, bs_,
+                dev, bh, cs, hd, cs, 1.0, &qkc_c, bm, &do_c, bv, 0.0, &du_c, bv,
             )?;
-            bgemm_tn(
-                dev, bh, hd, hd, cs, -1.0, &wm_c, bv, &du_c, bv, 1.0, &ds_p, bs_,
+            bgemm_nn(
+                dev, bh, cs, hd, hd, 1.0, &kd_c, bv, &ds_c, bs_, 1.0, &du_c, bv,
             )?;
-            let cd = s.cdec.slice(c..m);
-            launch_state_update_strided(dev, &ds_p, &ds_p, &ds_c, &cd, bh, hd2, bs_, nc)?;
+            if c > 0 {
+                // dS_{c-1} = dS_c * cdec_c + qs_c^T @ dO_c - W_c^T @ du_adj_c
+                let ds_p = s.dstates.slice((c - 1) * hd2..nst);
+                let qs_c = s.qs.slice(c * sv..cv);
+                let wm_c = s.wm.slice(c * sv..cv);
+                bgemm_tn(
+                    dev, bh, hd, hd, cs, 1.0, &qs_c, bv, &do_c, bv, 0.0, &ds_p, bs_,
+                )?;
+                bgemm_tn(
+                    dev, bh, hd, hd, cs, -1.0, &wm_c, bv, &du_c, bv, 1.0, &ds_p, bs_,
+                )?;
+                let cd = s.cdec.slice(c..m);
+                launch_state_update_strided(dev, &ds_p, &ds_p, &ds_c, &cd, bh, hd2, bs_, nc)?;
+            }
         }
     }
     // Everything below is batched over all M = BH*nchunk chunks.

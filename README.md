@@ -249,6 +249,7 @@ anything but `0`, `false`, `no`, `off` or empty:
 | Variable | Effect |
 |---|---|
 | `CROWDGPT_DN_STREAMED` | v1.7: use the streamed DeltaNet path (one chunk at a time, less memory, slower) instead of the batched one |
+| `CROWDGPT_DN_FUSED` | v1.7 batched DeltaNet path, CUDA and ROCm: `0` walks the chunk recurrence with five small launches per chunk instead of one fused kernel per layer |
 | `CROWDGPT_BF16_GEMM` | CUDA bf16 mode: `native` (or `1`/`true`/`yes`/`on`) forces cuBLAS bf16 GEMMs, `emulate` (or `0`/`false`/`no`/`off`) the fp32 emulation; default native on compute capability 8.0+ (see [bf16 mode](#bf16-mode)) |
 | `CROWDGPT_BF16_WEIGHT_COPY` | Native bf16, v1.7: on by default; `0` drops the bf16 copies of the weight matrices |
 | `CROWDGPT_BF16_COPIES` | Native bf16: on by default; `0` turns off every bf16 operand copy |
@@ -305,9 +306,9 @@ records `backend`, `device`, `cuda`/`hip` version (the loaded cuBLAS/HIP
 library), `weightDtype`, `throughput.autocast` and `throughput.peakReservedGb`
 (measured allocator high-water mark on CUDA, an estimate elsewhere). The v1.7
 document has the same shape plus `throughput.gradNorm`, `throughput.finite`,
-allocations per micro-step and `config.deltanetPath`. The v1.7 benchmark
-also prints, on stderr, the allocator cache misses and blocks freed per
-micro-step.
+allocations per micro-step, `config.deltanetPath` and `config.deltanetFused`.
+The v1.7 benchmark also prints, on stderr, the allocator cache misses and
+blocks freed per micro-step.
 
 ## Architecture
 
@@ -328,8 +329,9 @@ micro-step.
 - `src/dn.rs`: chunked DeltaNet forward/backward. With T a multiple of the
   chunk size it runs the state-independent work for all chunks at once
   (batched path, more memory) and walks only the state recurrence chunk by
-  chunk; otherwise, or if that scratch does not fit, it streams one chunk at
-  a time.
+  chunk, in one kernel per layer on CUDA and ROCm (`k_dn_recur_fwd` and
+  `k_dn_recur_bwd`, which keep the state in shared memory); otherwise, or if
+  that scratch does not fit, it streams one chunk at a time.
 - `src/delta.rs`: SPK3 (v1.7), SPK2/SPK1 sparse, dense bf16, NGD1 and engram
   q4 codecs.
 - `src/client/`: coordinator protocol, auth, Hugging Face cache, rounds,

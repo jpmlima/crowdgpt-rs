@@ -1029,6 +1029,7 @@ fn run_bench_v17(args: Args) -> Result<()> {
             "model": "Crowd-v1.7",
             "engram": engram_path.is_some(),
             "deltanetPath": if eng.dn.aligned { "batched" } else { "streamed" },
+            "deltanetFused": eng.dn.fused,
         },
         "params": total_params,
         "throughput": {
