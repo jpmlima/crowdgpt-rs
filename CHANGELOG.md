@@ -28,6 +28,27 @@ Add a line under **Unreleased** with each pull request.
 
 ### Performance
 
+- **v1.7 fewer passes around the attention and DeltaNet layers**
+  ([#19](https://github.com/jpmlima/crowdgpt-rs/pull/19)).
+  - **What changed:**
+    - GQA q and k go from the projection to the attention input in one
+      kernel each (`k_gqa_qk_prep`: layout, qk-norm, RoPE and, for k, the
+      kv-head expansion), and v in one more (`k_gqa_v_prep`: layout, value
+      residual, expansion). Before, each took four to six kernels and
+      copies.
+    - The DeltaNet q and k get their layout and L2 norm in one kernel
+      (`k_dn_l2_prep`), g its layout and SiLU (`k_dn_g_prep`), and the
+      output its norm, gate and layout (`k_dn_out`).
+    - The block backward builds the residual gradient in its output buffer
+      and adds the norm1 gradient onto it, dropping a copy and an add.
+    - `CROWDGPT_FUSED_PREP=0` keeps one kernel per step, the path of
+      backends without the new kernels (Metal).
+  - **Values:** unchanged. Gradients match main within atomic noise, in
+    fp32 and emulated bf16.
+  - **Scope:** CUDA and ROCm; Metal is unchanged.
+  - **Results** (fp32, batch 2): the kernels that changed take 47 ms less
+    GPU time per micro-step, about 1.2%.
+
 - **v1.7 DeltaNet chunk recurrence in one kernel per layer**
   ([#17](https://github.com/jpmlima/crowdgpt-rs/pull/17)).
   - **What changed:** the batched DeltaNet path walks the state recurrence

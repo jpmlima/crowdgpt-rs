@@ -395,6 +395,124 @@ pub(crate) fn k_rope_fwd(
     )
 }
 
+/// `CROWDGPT_FUSED_PREP=0` keeps the q/k/v preparation of the GQA and
+/// DeltaNet layers in one kernel per step (the path of backends without the
+/// fused kernels).
+pub(crate) fn fused_prep_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("CROWDGPT_FUSED_PREP").is_none() || crate::env_flag("CROWDGPT_FUSED_PREP")
+    })
+}
+
+/// Whether the GQA q/k/v preparation runs fused ([`gqa_qk_prep`],
+/// [`gqa_v_prep`]): CUDA and ROCm, head dim up to 128 and even.
+pub(crate) fn gqa_prep_fused(dev: &Device, hd: usize) -> bool {
+    fused_prep_allowed()
+        && hd <= 128
+        && hd.is_multiple_of(2)
+        && dev.has_kernel("k_gqa_qk_prep")
+        && dev.has_kernel("k_gqa_v_prep")
+}
+
+fn opt_buf(b: Option<&Buf>) -> Arg {
+    b.map_or(Arg::Ptr(0), Arg::buf)
+}
+
+/// One pass of `k_gqa_qk_prep`: the projection `src` (flat `[B*T, H*hd]` if
+/// `src_flat`, else head-major) is copied raw to `pre`, normalized with
+/// `norm_w` (rstd into `rstd`), rotated, and written head-major to `out`
+/// and, expanded `nrep` times, to `out_exp`. Same results as
+/// [`flat_to_heads`], [`k_rmsnorm_fwd`], [`k_rope_fwd`] and [`expand_kv_hm`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gqa_qk_prep(
+    dev: &Device,
+    out: &Buf,
+    out_exp: Option<&Buf>,
+    pre: Option<&Buf>,
+    rstd: &Buf,
+    src: &Buf,
+    src_flat: bool,
+    norm_w: Option<&Buf>,
+    eps: f32,
+    rmode: i32,
+    cos: &Buf,
+    sin: &Buf,
+    rope_rnd: bool,
+    (b, t, heads, hd, nrep): (usize, usize, usize, usize, usize),
+) -> Result<()> {
+    let rows = b * heads * t;
+    dev.launch(
+        "k_gqa_qk_prep",
+        (rows.div_ceil(8) as u32, 1, 1),
+        (256, 1, 1),
+        &[
+            Arg::buf(out),
+            opt_buf(out_exp),
+            opt_buf(pre),
+            Arg::buf(rstd),
+            Arg::buf(src),
+            i32a(src_flat as i32),
+            Arg::buf(norm_w.unwrap_or(src)),
+            i32a(norm_w.is_some() as i32),
+            Arg::F32(eps),
+            i32a(rmode),
+            Arg::buf(cos),
+            Arg::buf(sin),
+            i32a(rope_rnd as i32),
+            i32a(b as i32),
+            i32a(t as i32),
+            i32a(heads as i32),
+            i32a(hd as i32),
+            i32a(nrep as i32),
+        ],
+    )
+}
+
+/// One pass of `k_gqa_v_prep`: the projection `src` is written head-major to
+/// `raw` (and `pre`, `v0_out`), mixed with `v0` (value residual, weight
+/// `lam`) into `mix` and expanded `nrep` times into `v_exp`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gqa_v_prep(
+    dev: &Device,
+    raw: &Buf,
+    mix: &Buf,
+    v_exp: &Buf,
+    pre: Option<&Buf>,
+    v0_out: Option<&Buf>,
+    src: &Buf,
+    src_flat: bool,
+    v0: Option<&Buf>,
+    lam: f32,
+    rnd: bool,
+    (b, t, nkv, hd, nrep): (usize, usize, usize, usize, usize),
+) -> Result<()> {
+    let n = b * nkv * t * hd;
+    dev.launch(
+        "k_gqa_v_prep",
+        (grid_for(n), 1, 1),
+        (256, 1, 1),
+        &[
+            Arg::buf(raw),
+            Arg::buf(mix),
+            Arg::buf(v_exp),
+            opt_buf(pre),
+            opt_buf(v0_out),
+            Arg::buf(src),
+            i32a(src_flat as i32),
+            Arg::buf(v0.unwrap_or(src)),
+            Arg::F32(lam),
+            i32a(v0.is_some() as i32),
+            i32a(rnd as i32),
+            i32a(b as i32),
+            i32a(t as i32),
+            i32a(nkv as i32),
+            i32a(hd as i32),
+            i32a(nrep as i32),
+        ],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn k_rope_bwd(
     dev: &Device,
@@ -1175,6 +1293,22 @@ pub(crate) fn gqa_block_forward(
     )?;
     // ln_a feeds several projections: convert it once.
     let ln_a_copy = bf16_operand(dev, bf16, &sc.ln_a, nt * d)?;
+    // q/k/v layout, qk-norm, RoPE, value residual and kv expansion: one
+    // kernel per projection, else one kernel per step.
+    let fused = gqa_prep_fused(dev, hd);
+    let rows = b * nh * t;
+    let rows_k = b * nkv * t;
+    let rstd_q = sc.qk_rstd.slice(0..rows);
+    let rstd_k = sc.qk_rstd.slice(rows..rows + rows_k);
+    let q_norm = bo.q_norm.filter(|_| bo.has_qk_norm).map(|o| o.slice(w));
+    let k_norm = bo.k_norm.filter(|_| bo.has_qk_norm).map(|o| o.slice(w));
+    let has_vres = bo.accept_value_residual && v0_in.is_some();
+    let lam = if has_vres {
+        let a = dev.clone_dtoh(&bo.v_res_alpha.unwrap().slice(w))?;
+        1.0f32 / (1.0f32 + (-a[0]).exp())
+    } else {
+        0.0
+    };
     // The FP32 residual is normalized and scaled before the BF16 linear cast.
     linear_fwd(
         dev,
@@ -1190,9 +1324,28 @@ pub(crate) fn gqa_block_forward(
         bf16,
         true,
     )?;
-    flat_to_heads(dev, &sc.q, &sc.t1, b, t, nh, hd)?;
-    if let Some(a) = act {
-        k_copy(dev, &a.proj[0], &sc.q, nt * qd)?;
+    if fused {
+        gqa_qk_prep(
+            dev,
+            &sc.q,
+            None,
+            act.map(|a| &a.proj[0]),
+            &rstd_q,
+            &sc.t1,
+            true,
+            q_norm.as_ref(),
+            cfg.rms_eps,
+            rmode,
+            &sc.cos,
+            &sc.sin,
+            bf16,
+            (b, t, nh, hd, 1),
+        )?;
+    } else {
+        flat_to_heads(dev, &sc.q, &sc.t1, b, t, nh, hd)?;
+        if let Some(a) = act {
+            k_copy(dev, &a.proj[0], &sc.q, nt * qd)?;
+        }
     }
     linear_fwd(
         dev,
@@ -1208,9 +1361,28 @@ pub(crate) fn gqa_block_forward(
         bf16,
         true,
     )?;
-    flat_to_heads(dev, &sc.k, &sc.t1, b, t, nkv, hd)?;
-    if let Some(a) = act {
-        k_copy(dev, &a.proj[1], &sc.k, nt * kvd)?;
+    if fused {
+        gqa_qk_prep(
+            dev,
+            &sc.k,
+            Some(&sc.k_exp),
+            act.map(|a| &a.proj[1]),
+            &rstd_k,
+            &sc.t1,
+            true,
+            k_norm.as_ref(),
+            cfg.rms_eps,
+            rmode,
+            &sc.cos,
+            &sc.sin,
+            bf16,
+            (b, t, nkv, hd, cfg.n_rep()),
+        )?;
+    } else {
+        flat_to_heads(dev, &sc.k, &sc.t1, b, t, nkv, hd)?;
+        if let Some(a) = act {
+            k_copy(dev, &a.proj[1], &sc.k, nt * kvd)?;
+        }
     }
     linear_fwd(
         dev,
@@ -1226,70 +1398,81 @@ pub(crate) fn gqa_block_forward(
         bf16,
         true,
     )?;
-    flat_to_heads(dev, &sc.v, &sc.t1, b, t, nkv, hd)?;
-    if let Some(a) = act {
-        k_copy(dev, &a.proj[2], &sc.v, nt * kvd)?;
-    }
-    drop(ln_a_copy);
-    if bo.has_qk_norm {
-        let rows = b * nh * t;
-        let rows_k = b * nkv * t;
-        let rstd_q = sc.qk_rstd.slice(0..rows);
-        let rstd_k = sc.qk_rstd.slice(rows..rows + rows_k);
-        k_rmsnorm_fwd(
+    if fused {
+        gqa_v_prep(
             dev,
-            &sc.q,
-            &rstd_q,
-            &sc.q,
-            &bo.q_norm.unwrap().slice(w),
-            None,
-            rows,
-            hd,
-            cfg.rms_eps,
-            rmode,
-        )?;
-        k_rmsnorm_fwd(
-            dev,
-            &sc.k,
-            &rstd_k,
-            &sc.k,
-            &bo.k_norm.unwrap().slice(w),
-            None,
-            rows_k,
-            hd,
-            cfg.rms_eps,
-            rmode,
-        )?;
-    }
-    k_rope_fwd(dev, &sc.dq, &sc.q, &sc.cos, &sc.sin, b, t, nh, hd, bf16)?;
-    k_copy(dev, &sc.q, &sc.dq, nt * qd)?;
-    k_rope_fwd(
-        dev, &sc.dk_exp, &sc.k, &sc.cos, &sc.sin, b, t, nkv, hd, bf16,
-    )?;
-    k_copy(dev, &sc.k, &sc.dk_exp, nt * kvd)?;
-    if let Some(v0o) = v0_out {
-        k_copy(dev, v0o, &sc.v, nt * kvd)?;
-    }
-    let has_vres = bo.accept_value_residual && v0_in.is_some();
-    if has_vres {
-        let ap = bo.v_res_alpha.unwrap();
-        let a = dev.clone_dtoh(&ap.slice(w))?;
-        let lam = 1.0f32 / (1.0f32 + (-a[0]).exp());
-        k_vres_mix_fwd_kernel(
-            dev,
-            &sc.dv_mix,
             &sc.v,
-            v0_in.unwrap(),
-            lam,
+            &sc.dv_mix,
+            &sc.v_exp,
+            act.map(|a| &a.proj[2]),
+            v0_out,
+            &sc.t1,
             true,
+            v0_in.filter(|_| has_vres),
+            lam,
             bf16,
-            nt * kvd,
+            (b, t, nkv, hd, cfg.n_rep()),
         )?;
     } else {
-        k_copy(dev, &sc.dv_mix, &sc.v, nt * kvd)?;
+        flat_to_heads(dev, &sc.v, &sc.t1, b, t, nkv, hd)?;
+        if let Some(a) = act {
+            k_copy(dev, &a.proj[2], &sc.v, nt * kvd)?;
+        }
     }
-    expand_kv_hm(dev, &sc.k_exp, &sc.k, b, t, nkv, nh, hd, cfg.n_rep())?;
-    expand_kv_hm(dev, &sc.v_exp, &sc.dv_mix, b, t, nkv, nh, hd, cfg.n_rep())?;
+    drop(ln_a_copy);
+    if !fused {
+        if bo.has_qk_norm {
+            k_rmsnorm_fwd(
+                dev,
+                &sc.q,
+                &rstd_q,
+                &sc.q,
+                &bo.q_norm.unwrap().slice(w),
+                None,
+                rows,
+                hd,
+                cfg.rms_eps,
+                rmode,
+            )?;
+            k_rmsnorm_fwd(
+                dev,
+                &sc.k,
+                &rstd_k,
+                &sc.k,
+                &bo.k_norm.unwrap().slice(w),
+                None,
+                rows_k,
+                hd,
+                cfg.rms_eps,
+                rmode,
+            )?;
+        }
+        k_rope_fwd(dev, &sc.dq, &sc.q, &sc.cos, &sc.sin, b, t, nh, hd, bf16)?;
+        k_copy(dev, &sc.q, &sc.dq, nt * qd)?;
+        k_rope_fwd(
+            dev, &sc.dk_exp, &sc.k, &sc.cos, &sc.sin, b, t, nkv, hd, bf16,
+        )?;
+        k_copy(dev, &sc.k, &sc.dk_exp, nt * kvd)?;
+        if let Some(v0o) = v0_out {
+            k_copy(dev, v0o, &sc.v, nt * kvd)?;
+        }
+        if has_vres {
+            k_vres_mix_fwd_kernel(
+                dev,
+                &sc.dv_mix,
+                &sc.v,
+                v0_in.unwrap(),
+                lam,
+                true,
+                bf16,
+                nt * kvd,
+            )?;
+        } else {
+            k_copy(dev, &sc.dv_mix, &sc.v, nt * kvd)?;
+        }
+        expand_kv_hm(dev, &sc.k_exp, &sc.k, b, t, nkv, nh, hd, cfg.n_rep())?;
+        expand_kv_hm(dev, &sc.v_exp, &sc.dv_mix, b, t, nkv, nh, hd, cfg.n_rep())?;
+    }
     attention_forward(
         dev, &sc.q, &sc.k_exp, &sc.v_exp, &sc.o, &sc.scores, b, t, nh, hd, bf16,
     )?;
@@ -2651,131 +2834,244 @@ fn gqa_block_backward(
     } else {
         None
     };
-    if let Some(a) = act {
-        k_copy(dev, &sc.q, &a.proj[0], nt * qd)?;
-    } else {
-        linear_fwd(
-            dev,
-            &sc.ln_a,
-            nt,
-            d,
-            &bo.q_w.unwrap().slice(w),
-            qd,
-            &sc.t1,
-            &sc.tmp_g,
-            &sc.tmp_w,
-            bf16,
-            bf16,
-            true,
-        )?;
-        flat_to_heads(dev, &sc.q, &sc.t1, b, t, nh, hd)?;
-    }
+    let fused = gqa_prep_fused(dev, hd);
     let rows = b * nh * t;
     let rows_k = b * nkv * t;
     let rstd_q = sc.qk_rstd.slice(0..rows);
     let rstd_k = sc.qk_rstd.slice(rows..rows + rows_k);
+    let q_norm = bo.q_norm.filter(|_| bo.has_qk_norm).map(|o| o.slice(w));
+    let k_norm = bo.k_norm.filter(|_| bo.has_qk_norm).map(|o| o.slice(w));
     // RMSNorm backward needs the pre-norm input: keep the raw q/k heads.
     let q_pre_rope = dev.alloc_uninit(nt * qd)?;
-    k_copy(dev, &q_pre_rope, &sc.q, nt * qd)?;
-    if bo.has_qk_norm {
-        k_rmsnorm_fwd(
-            dev,
-            &sc.q,
-            &rstd_q,
-            &sc.q,
-            &bo.q_norm.unwrap().slice(w),
-            None,
-            rows,
-            hd,
-            cfg.rms_eps,
-            rmode,
-        )?;
-    }
-    k_rope_fwd(dev, &sc.dq, &sc.q, &sc.cos, &sc.sin, b, t, nh, hd, bf16)?;
-    k_copy(dev, &sc.q, &sc.dq, nt * qd)?;
-    if let Some(a) = act {
-        k_copy(dev, &sc.k, &a.proj[1], nt * kvd)?;
-    } else {
-        linear_fwd(
-            dev,
-            &sc.ln_a,
-            nt,
-            d,
-            &bo.k_w.unwrap().slice(w),
-            kvd,
-            &sc.t1,
-            &sc.tmp_g,
-            &sc.tmp_w,
-            bf16,
-            bf16,
-            true,
-        )?;
-        flat_to_heads(dev, &sc.k, &sc.t1, b, t, nkv, hd)?;
-    }
     let k_pre_rope = dev.alloc_uninit(nt * kvd)?;
-    k_copy(dev, &k_pre_rope, &sc.k, nt * kvd)?;
-    if bo.has_qk_norm {
-        k_rmsnorm_fwd(
-            dev,
-            &sc.k,
-            &rstd_k,
-            &sc.k,
-            &bo.k_norm.unwrap().slice(w),
-            None,
-            rows_k,
-            hd,
-            cfg.rms_eps,
-            rmode,
-        )?;
-    }
-    k_rope_fwd(
-        dev, &sc.dk_exp, &sc.k, &sc.cos, &sc.sin, b, t, nkv, hd, bf16,
-    )?;
-    k_copy(dev, &sc.k, &sc.dk_exp, nt * kvd)?; // sc.k now post-rope
-    if let Some(a) = act {
-        k_copy(dev, &sc.v, &a.proj[2], nt * kvd)?;
-    } else {
-        linear_fwd(
-            dev,
-            &sc.ln_a,
-            nt,
-            d,
-            &bo.v_w.unwrap().slice(w),
-            kvd,
-            &sc.t1,
-            &sc.tmp_g,
-            &sc.tmp_w,
-            bf16,
-            bf16,
-            true,
-        )?;
-        flat_to_heads(dev, &sc.v, &sc.t1, b, t, nkv, hd)?; // raw v (pre-mix)
-    }
-    drop(ln_a_copy);
     let has_vres = bo.accept_value_residual && v0_in.is_some();
     let lam = if has_vres {
-        let ap = bo.v_res_alpha.unwrap();
-        let a = dev.clone_dtoh(&ap.slice(w))?;
+        let a = dev.clone_dtoh(&bo.v_res_alpha.unwrap().slice(w))?;
         1.0f32 / (1.0f32 + (-a[0]).exp())
     } else {
         0.0
     };
-    if has_vres {
-        k_vres_mix_fwd_kernel(
+    if fused {
+        // Each projection is prepared before the next one reuses t1.
+        let q_src = match act {
+            Some(a) => a.proj[0].clone(),
+            None => {
+                linear_fwd(
+                    dev,
+                    &sc.ln_a,
+                    nt,
+                    d,
+                    &bo.q_w.unwrap().slice(w),
+                    qd,
+                    &sc.t1,
+                    &sc.tmp_g,
+                    &sc.tmp_w,
+                    bf16,
+                    bf16,
+                    true,
+                )?;
+                sc.t1.clone()
+            }
+        };
+        gqa_qk_prep(
             dev,
-            &sc.dv_mix,
-            &sc.v,
-            v0_in.unwrap(),
-            lam,
-            true,
+            &sc.q,
+            None,
+            Some(&q_pre_rope),
+            &rstd_q,
+            &q_src,
+            act.is_none(),
+            q_norm.as_ref(),
+            cfg.rms_eps,
+            rmode,
+            &sc.cos,
+            &sc.sin,
             bf16,
-            nt * kvd,
+            (b, t, nh, hd, 1),
+        )?;
+        let k_src = match act {
+            Some(a) => a.proj[1].clone(),
+            None => {
+                linear_fwd(
+                    dev,
+                    &sc.ln_a,
+                    nt,
+                    d,
+                    &bo.k_w.unwrap().slice(w),
+                    kvd,
+                    &sc.t1,
+                    &sc.tmp_g,
+                    &sc.tmp_w,
+                    bf16,
+                    bf16,
+                    true,
+                )?;
+                sc.t1.clone()
+            }
+        };
+        gqa_qk_prep(
+            dev,
+            &sc.k,
+            Some(&sc.k_exp),
+            Some(&k_pre_rope),
+            &rstd_k,
+            &k_src,
+            act.is_none(),
+            k_norm.as_ref(),
+            cfg.rms_eps,
+            rmode,
+            &sc.cos,
+            &sc.sin,
+            bf16,
+            (b, t, nkv, hd, cfg.n_rep()),
+        )?;
+        let v_src = match act {
+            Some(a) => a.proj[2].clone(),
+            None => {
+                linear_fwd(
+                    dev,
+                    &sc.ln_a,
+                    nt,
+                    d,
+                    &bo.v_w.unwrap().slice(w),
+                    kvd,
+                    &sc.t1,
+                    &sc.tmp_g,
+                    &sc.tmp_w,
+                    bf16,
+                    bf16,
+                    true,
+                )?;
+                sc.t1.clone()
+            }
+        };
+        drop(ln_a_copy);
+        gqa_v_prep(
+            dev,
+            &sc.v,
+            &sc.dv_mix,
+            &sc.v_exp,
+            None,
+            None,
+            &v_src,
+            act.is_none(),
+            v0_in.filter(|_| has_vres),
+            lam,
+            bf16,
+            (b, t, nkv, hd, cfg.n_rep()),
         )?;
     } else {
-        k_copy(dev, &sc.dv_mix, &sc.v, nt * kvd)?;
+        if let Some(a) = act {
+            k_copy(dev, &sc.q, &a.proj[0], nt * qd)?;
+        } else {
+            linear_fwd(
+                dev,
+                &sc.ln_a,
+                nt,
+                d,
+                &bo.q_w.unwrap().slice(w),
+                qd,
+                &sc.t1,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+                true,
+            )?;
+            flat_to_heads(dev, &sc.q, &sc.t1, b, t, nh, hd)?;
+        }
+        k_copy(dev, &q_pre_rope, &sc.q, nt * qd)?;
+        if bo.has_qk_norm {
+            k_rmsnorm_fwd(
+                dev,
+                &sc.q,
+                &rstd_q,
+                &sc.q,
+                &bo.q_norm.unwrap().slice(w),
+                None,
+                rows,
+                hd,
+                cfg.rms_eps,
+                rmode,
+            )?;
+        }
+        k_rope_fwd(dev, &sc.dq, &sc.q, &sc.cos, &sc.sin, b, t, nh, hd, bf16)?;
+        k_copy(dev, &sc.q, &sc.dq, nt * qd)?;
+        if let Some(a) = act {
+            k_copy(dev, &sc.k, &a.proj[1], nt * kvd)?;
+        } else {
+            linear_fwd(
+                dev,
+                &sc.ln_a,
+                nt,
+                d,
+                &bo.k_w.unwrap().slice(w),
+                kvd,
+                &sc.t1,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+                true,
+            )?;
+            flat_to_heads(dev, &sc.k, &sc.t1, b, t, nkv, hd)?;
+        }
+        k_copy(dev, &k_pre_rope, &sc.k, nt * kvd)?;
+        if bo.has_qk_norm {
+            k_rmsnorm_fwd(
+                dev,
+                &sc.k,
+                &rstd_k,
+                &sc.k,
+                &bo.k_norm.unwrap().slice(w),
+                None,
+                rows_k,
+                hd,
+                cfg.rms_eps,
+                rmode,
+            )?;
+        }
+        k_rope_fwd(
+            dev, &sc.dk_exp, &sc.k, &sc.cos, &sc.sin, b, t, nkv, hd, bf16,
+        )?;
+        k_copy(dev, &sc.k, &sc.dk_exp, nt * kvd)?; // sc.k now post-rope
+        if let Some(a) = act {
+            k_copy(dev, &sc.v, &a.proj[2], nt * kvd)?;
+        } else {
+            linear_fwd(
+                dev,
+                &sc.ln_a,
+                nt,
+                d,
+                &bo.v_w.unwrap().slice(w),
+                kvd,
+                &sc.t1,
+                &sc.tmp_g,
+                &sc.tmp_w,
+                bf16,
+                bf16,
+                true,
+            )?;
+            flat_to_heads(dev, &sc.v, &sc.t1, b, t, nkv, hd)?; // raw v (pre-mix)
+        }
+        drop(ln_a_copy);
+        if has_vres {
+            k_vres_mix_fwd_kernel(
+                dev,
+                &sc.dv_mix,
+                &sc.v,
+                v0_in.unwrap(),
+                lam,
+                true,
+                bf16,
+                nt * kvd,
+            )?;
+        } else {
+            k_copy(dev, &sc.dv_mix, &sc.v, nt * kvd)?;
+        }
+        expand_kv_hm(dev, &sc.k_exp, &sc.k, b, t, nkv, nh, hd, cfg.n_rep())?;
+        expand_kv_hm(dev, &sc.v_exp, &sc.dv_mix, b, t, nkv, nh, hd, cfg.n_rep())?;
     }
-    expand_kv_hm(dev, &sc.k_exp, &sc.k, b, t, nkv, nh, hd, cfg.n_rep())?;
-    expand_kv_hm(dev, &sc.v_exp, &sc.dv_mix, b, t, nkv, nh, hd, cfg.n_rep())?;
     // The attention output, kept by the forward or recomputed (the attention
     // backward recomputes the probabilities itself and needs only q, k, v).
     let o_flat = match o_keep {
@@ -2923,11 +3219,12 @@ fn gqa_block_backward(
         true,
     )?;
     drop(ln_b_copy);
-    // norm2 backward params + dx -> add dy to form grad wrt x1
-    let dx1 = dev.alloc_uninit(nt * d)?;
+    // norm2 backward params + dx -> add dy to form grad wrt x1. It is built
+    // in dx_out, which this block writes only at the end, by accumulating
+    // the norm1 gradient onto it.
     k_rmsnorm_bwd_dx(
         dev,
-        &dx1,
+        dx_out,
         &sc.dx2,
         &x1,
         &sc.rstd_b,
@@ -2959,13 +3256,8 @@ fn gqa_block_backward(
     if let (Some(dfm), Some(gm)) = (d_fm.as_ref(), film_m_g) {
         k_add_inplace(dev, gm, dfm, d)?;
     }
-    // grad wrt x1 = dy + dx1
-    if bf16 {
-        // dy contribution from residual is fp32 add of dtype-rounded dy? PyTorch residual add
-        // stays fp32 (x1 is fp32) => add dx1+dy in fp32 (dy already bf16-valued from linear_bwd dx).
-    }
-    let grad_x1 = dev.alloc_uninit(nt * d)?;
-    k_copy(dev, &grad_x1, &dx1, nt * d)?;
+    // grad wrt x1 = dx1 + dy, in fp32 (dy is already bf16-valued in bf16 mode).
+    let grad_x1 = dx_out.clone();
     k_add_inplace(dev, &grad_x1, dy, nt * d)?;
 
     // ---- o_proj backward ----
@@ -3212,6 +3504,7 @@ fn gqa_block_backward(
     if let (Some(dfa), Some(ga)) = (d_fa.as_ref(), film_a_g) {
         k_add_inplace(dev, ga, dfa, d)?;
     }
+    // dx_out holds grad_x1: add the norm1 gradient onto it.
     k_rmsnorm_bwd_dx(
         dev,
         dx_out,
@@ -3222,10 +3515,9 @@ fn gqa_block_backward(
         film_a,
         nt,
         d,
-        false,
+        true,
         false,
     )?;
-    k_add_inplace(dev, dx_out, &grad_x1, nt * d)?;
     Ok(())
 }
 
@@ -3537,10 +3829,10 @@ fn deltanet_block_backward(
         true,
     )?;
     drop(ln_b_copy);
-    let dx1 = dev.alloc_uninit(nt * d)?;
+    // grad wrt x1 is built in dx_out, as in the GQA block.
     k_rmsnorm_bwd_dx(
         dev,
-        &dx1,
+        dx_out,
         &sc.dx2,
         &proj_out,
         &sc.rstd_b,
@@ -3571,8 +3863,7 @@ fn deltanet_block_backward(
     if let (Some(dfm), Some(gm)) = (d_fm.as_ref(), film_m_g) {
         k_add_inplace(dev, gm, dfm, d)?;
     }
-    let grad_x1 = dev.alloc_uninit(nt * d)?;
-    k_copy(dev, &grad_x1, &dx1, nt * d)?;
+    let grad_x1 = dx_out.clone();
     k_add_inplace(dev, &grad_x1, dy, nt * d)?;
 
     // ---- DeltaNet proj backward ----
@@ -3754,6 +4045,7 @@ fn deltanet_block_backward(
     if let (Some(dfa), Some(ga)) = (d_fa.as_ref(), film_a_g) {
         k_add_inplace(dev, ga, dfa, d)?;
     }
+    // dx_out holds grad_x1: add the norm1 gradient onto it.
     k_rmsnorm_bwd_dx(
         dev,
         dx_out,
@@ -3764,10 +4056,9 @@ fn deltanet_block_backward(
         film_a,
         nt,
         d,
-        false,
+        true,
         false,
     )?;
-    k_add_inplace(dev, dx_out, &grad_x1, nt * d)?;
     Ok(())
 }
 

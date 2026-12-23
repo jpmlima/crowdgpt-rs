@@ -253,6 +253,7 @@ anything but `0`, `false`, `no`, `off` or empty:
 |---|---|
 | `CROWDGPT_DN_STREAMED` | v1.7: use the streamed DeltaNet path (one chunk at a time, less memory, slower) instead of the batched one |
 | `CROWDGPT_DN_FUSED` | v1.7 batched DeltaNet path, CUDA and ROCm: `0` walks the chunk recurrence with five small launches per chunk instead of one fused kernel per layer |
+| `CROWDGPT_FUSED_PREP` | v1.7, CUDA and ROCm: `0` prepares the GQA q/k/v (layout, qk-norm, RoPE, value residual, kv expansion) and the DeltaNet inputs and output (layout, L2 norm, SiLU, output norm and gate) with one kernel per step instead of one per tensor |
 | `CROWDGPT_BF16_GEMM` | CUDA bf16 mode: `native` (or `1`/`true`/`yes`/`on`) forces cuBLAS bf16 GEMMs, `emulate` (or `0`/`false`/`no`/`off`) the fp32 emulation; default native on compute capability 8.0+ (see [bf16 mode](#bf16-mode)) |
 | `CROWDGPT_BF16_WEIGHT_COPY` | Native bf16, v1.7: on by default; `0` drops the bf16 copies of the weight matrices |
 | `CROWDGPT_BF16_COPIES` | Native bf16: on by default; `0` turns off every bf16 operand copy |

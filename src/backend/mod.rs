@@ -157,6 +157,11 @@ pub const EXTRA_KERNEL_NAMES: &[&str] = &[
     "k_round_add_bf16",
     "k_dn_recur_fwd",
     "k_dn_recur_bwd",
+    "k_gqa_qk_prep",
+    "k_gqa_v_prep",
+    "k_dn_l2_prep",
+    "k_dn_g_prep",
+    "k_dn_out",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
