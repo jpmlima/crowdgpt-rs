@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::Precision;
 use crate::client::hf::fetch_weights_from_hf;
+use crate::client::host::{self, Phase};
 use crate::client::net::{
     Heartbeat, fetch_task, fetch_task_metadata, release_task, wait_for_round,
 };
@@ -604,6 +605,7 @@ fn load_task_and_weights(
             .unwrap_or("");
         let v17_task = task_is_v17(&md);
         if src == "huggingface" {
+            host::status(Phase::Downloading);
             log_info("Checking weights on Hugging Face...");
             let got = fetch_weights_from_hf(client, &md, Some(hb)).and_then(|(m, e)| {
                 if engram_active && e.is_none() {
@@ -618,7 +620,7 @@ fn load_task_and_weights(
                     engram_base = e;
                 }
                 Err(e) => {
-                    if hb.should_stop() {
+                    if stopped(hb) {
                         return Ok(None);
                     }
                     if v17_task {
@@ -651,6 +653,7 @@ fn load_task_and_weights(
         }
     }
     if model_base.is_none() || (engram_active && engram_base.is_none()) {
+        host::status(Phase::Downloading);
         log_info("Downloading weights from coordinator...");
         let fetched = fetch_task(client, token, Some(hb))?;
         let Some((md2, wb)) = fetched else {
@@ -992,7 +995,11 @@ fn write_delta(
 }
 
 pub fn run_single_round(client: &mut Client, token: Option<&str>) -> Result<()> {
-    let rs = wait_for_round(client, token)?.ok_or_else(|| anyhow!("no round status"))?;
+    host::status(Phase::Waiting);
+    let Some(rs) = wait_for_round(client, token)? else {
+        // Only a stop signal ends the wait without a status.
+        return Ok(());
+    };
     let cr = rs.get("current_round").cloned().unwrap_or(json!(0));
     let headers = client.base_headers(token);
     let hb = Heartbeat::start(client.http.clone(), &client.cfg.server, &headers, cr);
@@ -1132,6 +1139,7 @@ fn run_round_with_heartbeat(
         ));
     }
 
+    host::status(Phase::Preparing);
     log_info("Preparing model...");
     let force_lr = meta.cohort_mode && meta.lr_from_server;
     if force_lr
@@ -1263,6 +1271,7 @@ fn run_round_with_heartbeat(
         }
     };
 
+    let _training = host::Training::start();
     if meta.cohort_mode {
         log_info("[COHORT] training");
     } else {
@@ -1273,7 +1282,8 @@ fn run_round_with_heartbeat(
         engine.zero_grads()?;
         let mut cal_count = 0usize;
         while micro_step < cal_max && cs.elapsed().as_secs_f64() < CAL_TIME_BUDGET {
-            if hb.should_stop() {
+            if stopped(hb) {
+                interrupted();
                 return Ok(());
             }
             if ds.needs_new_subchunk(bs) {
@@ -1301,7 +1311,8 @@ fn run_round_with_heartbeat(
                 ));
             }
         }
-        if hb.should_stop() {
+        if stopped(hb) {
+            interrupted();
             return Ok(());
         }
         if cal_count > 0
@@ -1342,7 +1353,7 @@ fn run_round_with_heartbeat(
     };
 
     loop {
-        if hb.should_stop() {
+        if stopped(hb) {
             break;
         }
         if meta.cohort_mode {
@@ -1358,7 +1369,7 @@ fn run_round_with_heartbeat(
         accum_count = 0;
         als = 0.0f64;
         for mi in 0..accum {
-            if hb.should_stop() {
+            if stopped(hb) {
                 break;
             }
             if meta.cohort_mode {
@@ -1393,14 +1404,23 @@ fn run_round_with_heartbeat(
             }
             if last_stats.elapsed().as_secs_f64() >= 1.0 {
                 last_stats = Instant::now();
-                log_info(&format!(
-                    "[train] step {micro_step} loss {:.4} tps {:.0}",
+                let elapsed = cs.elapsed().as_secs_f64();
+                let (target, left) = host::train_progress(
+                    micro_step,
+                    meta.cohort_mode.then_some(cohort_steps),
+                    elapsed,
+                    deadline.map(|d| d.saturating_duration_since(Instant::now()).as_secs_f64()),
+                );
+                log_info(&host::train_line(
+                    micro_step,
+                    target,
                     als / accum_count.max(1) as f64,
-                    tt as f64 / cs.elapsed().as_secs_f64().max(0.001)
+                    tt as f64 / elapsed.max(0.001),
+                    left,
                 ));
             }
         }
-        if hb.should_stop() || accum_count == 0 {
+        if stopped(hb) || accum_count == 0 {
             break;
         }
         if !step_window_end(
@@ -1432,6 +1452,10 @@ fn run_round_with_heartbeat(
                 reported
             ));
         }
+    }
+    if host::stop_requested() {
+        interrupted();
+        return Ok(());
     }
     if hb.should_stop() {
         log_info("Round ended before local training finished. Partial progress was not submitted.");
@@ -1579,8 +1603,21 @@ fn run_round_with_heartbeat(
         let _ = std::fs::remove_file(&tmp_path);
         return Ok(());
     }
+    host::status(Phase::Uploading);
     upload_delta_file(client, token, &tmp_path, delta_size, &meta_val);
     Ok(())
+}
+
+/// Whether training should stop: the round ended, or a stop signal came.
+fn stopped(hb: &Heartbeat) -> bool {
+    hb.should_stop() || host::stop_requested()
+}
+
+/// Logs why the task ends without a delta. A stop signal reads as in Burn.
+fn interrupted() {
+    if host::stop_requested() {
+        log_info("Training interrupted. Partial progress was not submitted.");
+    }
 }
 
 #[cfg(test)]

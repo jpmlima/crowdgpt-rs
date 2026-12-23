@@ -7,6 +7,7 @@
 //! bf16 and NGD1) and direct or chunked upload with retry/refusal handling.
 
 pub(crate) mod hf;
+pub(crate) mod host;
 pub(crate) mod net;
 pub(crate) mod round;
 pub(crate) mod upload;
@@ -991,8 +992,13 @@ pub fn run_client(cfg: ClientConfig) -> Result<i32> {
     } else {
         0
     };
+    host::install_stop_handlers();
     let mut round_count = 0usize;
+    let mut fails = 0usize;
     while max_rounds == 0 || round_count < max_rounds {
+        if host::stop_requested() {
+            break;
+        }
         round_count += 1;
         if max_rounds > 0 {
             log_info(&format!("Round {round_count}/{max_rounds}"));
@@ -1001,8 +1007,9 @@ pub fn run_client(cfg: ClientConfig) -> Result<i32> {
         }
         let res = round::run_single_round(&mut client, token.as_deref());
         match res {
-            Ok(()) => {}
+            Ok(()) => fails = 0,
             Err(e) => {
+                fails += 1;
                 if let Some(ce) = e.downcast_ref::<ClientError>() {
                     match ce {
                         ClientError::CoordinatorRejected { .. } => return Err(e),
@@ -1011,16 +1018,21 @@ pub fn run_client(cfg: ClientConfig) -> Result<i32> {
                             log_warn(&format!("Round failed: {e}"));
                         }
                     }
+                } else if host::stop_requested() {
+                    log_info(&format!("Round stopped: {e:#}"));
                 } else {
                     log_warn(&format!("Round failed: {e:#}"));
                 }
             }
         }
-        if max_rounds > 0 && round_count >= max_rounds {
+        if host::stop_requested() || (max_rounds > 0 && round_count >= max_rounds) {
             break;
         }
-        log_info("Auto-relaunching next round in 10s...");
-        std::thread::sleep(std::time::Duration::from_secs(10));
+        const ROUND_WAIT_S: u64 = 10;
+        log_info(&host::round_end_line(fails, ROUND_WAIT_S));
+        if !net::interruptible_sleep(ROUND_WAIT_S as f64, None) {
+            break;
+        }
     }
     Ok(0)
 }

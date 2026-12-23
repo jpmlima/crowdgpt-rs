@@ -247,7 +247,7 @@ fn try_download(
     let mut reader = resp.into_reader();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
-        if hb.map(|h| h.should_stop()).unwrap_or(false) {
+        if hb.is_some_and(|h| h.should_stop()) || crate::client::host::stop_requested() {
             let _ = file.flush();
             bail!("Stop requested");
         }

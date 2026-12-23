@@ -218,6 +218,21 @@ Exit codes: `0` ok, `1` error, `2` authentication/usage error, `5` no task
 process list (`ps`). Prefer `--login` once (the password prompt does not echo)
 or the `CROWDGPT_PASSWORD` / `CROWDGPT_TOKEN` environment variables.
 
+### Running from the CrowdGPT client
+
+The CrowdGPT client can start crowdgpt-rs in place of its Burn engine. Start
+the client with `CROWDGPT_BURN_BIN` set to the path of the crowdgpt-rs binary
+and pick a Burn CUDA or ROCm backend in it.
+
+The client runs `crowdgpt-rs run --server URL --no-tui --device cuda ...`.
+The leading `run` is dropped, `--device cuda|rocm|metal` sets
+`CROWDGPT_BACKEND` unless it is set already, and `--no-tui` and `--layout`
+are accepted and ignored. There is no Vulkan backend here, so
+`--device vulkan` exits with an error. Status, training and round lines
+follow Burn's format, so the client's dashboard follows the run. Ctrl+C or
+SIGTERM ends the current micro-step without submitting the partial work and
+gives an upload 15 s more. A second signal quits at once.
+
 ### Advanced environment variables
 
 These are for testing and debugging. Most override what the coordinator asks
