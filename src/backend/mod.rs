@@ -1196,7 +1196,6 @@ impl Device {
     }
 }
 
-/// Number and total bytes of `Device::alloc` calls since start (profiling).
 /// Physical RAM from `/proc/meminfo` (Linux), if known.
 pub fn ram_total_bytes() -> Option<u64> {
     std::fs::read_to_string("/proc/meminfo")
@@ -1210,6 +1209,7 @@ pub fn ram_total_bytes() -> Option<u64> {
         .map(|kb| kb * 1024)
 }
 
+/// Number and total bytes of `Device::alloc` calls since start (profiling).
 pub static ALLOC_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ALLOC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
