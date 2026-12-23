@@ -1,0 +1,169 @@
+# Changelog
+
+Changes to crowdgpt-rs, newest first, grouped by the day they reached `main`.
+Each entry links to its pull request. Throughput figures are what each change
+measured on its own test card, a GTX 1080 Ti unless noted, for Crowd-v1.7 at
+sequence length 2048. They depend on the machine's load, so compare them only
+within an entry.
+
+Add a line under **Unreleased** with each pull request.
+
+## Unreleased
+
+### Documentation
+
+- **CHANGELOG and README update**
+  ([#15](https://github.com/jpmlima/crowdgpt-rs/pull/15)).
+  - **CHANGELOG.md:** new, with the history above.
+  - **README memory section:** describes the v1.7 memory planning.
+  - **Switch table:** adds the 9 switches it was missing.
+  - **Requirements:** adds the GB10 (sm_121) and the NVRTC architecture
+    rule.
+
+## 2026-12-23
+
+### Performance
+
+- **v1.7 memory planning no longer depends on luck**
+  ([#14](https://github.com/jpmlima/crowdgpt-rs/pull/14)).
+  - **Before:** on 11–16 GB cards, whether micro-step 0 ran out of memory
+    decided the keeps:
+    - if it did not, the CUDA block cache still held the working set and
+      nothing was kept;
+    - if it did, the plan kept more than fit, and every micro-step then
+      released the whole cache twice.
+  - **Block cache:** reuses a free block up to 1/8 larger than the request.
+    When memory runs out, it uses a cached block up to twice the size, or
+    frees only the blocks the allocation needs.
+  - **Planner:** budgets from free memory plus the cached blocks, less the
+    peak scratch of the first micro-step.
+  - **Results:**
+    - fp32, batch 2: 0 → 16 attention layers and 6 blocks kept, about
+      950 → 1008 tok/s.
+    - fp32, batch 1: 20 → 28 blocks kept, 1036 → 1081 tok/s.
+    - Peak reserved memory without keeps: 10.09 → 9.34 GB.
+- **v1.7 keeps block activations**
+  ([#10](https://github.com/jpmlima/crowdgpt-rs/pull/10)).
+  - **What is kept:** what the projection GEMMs of a block produce, for as
+    many blocks as memory allows, so the backward does not recompute those
+    GEMMs.
+  - **Results at batch 1:** fp32 997 → 1068 tok/s, bf16 950 → 1011 tok/s.
+  - **Shared budget:** the attention keep, the bf16 weight copies and the
+    activation keep now share one memory budget. On memory shared with the
+    host, it leaves room for the optimizer state, and it respects
+    `--vram-gb`.
+- **Native bf16 converts each GEMM operand once**
+  ([#9](https://github.com/jpmlima/crowdgpt-rs/pull/9)).
+  - **Weights:** converted once per optimizer step.
+  - **Output gradient:** converted once per linear backward.
+  - **Normed inputs:** converted once per group of projections that read
+    them.
+  - **Logits gradient:** converted once for all vocabulary slices of the CE
+    and MTP heads.
+  - **Why:** on a GB10 these conversions had taken 18% of a bf16
+    micro-step.
+
+### Added
+
+- **ROCm native bf16 GEMMs** through hipBLAS 3.x `hipblasGemmEx`, by drluc1
+  ([#12](https://github.com/jpmlima/crowdgpt-rs/pull/12)).
+  - **Selection:** probed at start-up, automatic on gfx1201, and
+    `CROWDGPT_BF16_GEMM=native` on other AMD GPUs.
+  - **Batched bf16 attention:** opt-in on ROCm with `CROWDGPT_BF16_ATTN=1`.
+- **Allocator counters in the v1.7 benchmark:** it prints the cache misses
+  and blocks freed per micro-step
+  ([#14](https://github.com/jpmlima/crowdgpt-rs/pull/14)).
+
+### Changed
+
+- **v1.7 bf16 rounding follows PyTorch autocast more closely**, by drluc1
+  ([#12](https://github.com/jpmlima/crowdgpt-rs/pull/12)).
+  - **What changed:** the rounding of the residual stream, the main, Q/K,
+    loop and final RMSNorms, and the rotary embeddings.
+  - **bf16 on CUDA** (GTX 1080 Ti, emulated): the mean per-parameter
+    gradient difference from fp32 fell from 2.1% to 0.6%.
+  - **fp32:** changes only in the last bits; losses are unchanged.
+- **`CROWDGPT_BF16_GEMM` accepts on and off words**
+  ([#11](https://github.com/jpmlima/crowdgpt-rs/pull/11)): `false`, `no` and
+  `off` select the emulation, and `true`, `yes` and `on` select native.
+
+### Documentation
+
+- **README bf16 section** describes the native and emulated paths and their
+  switches ([#11](https://github.com/jpmlima/crowdgpt-rs/pull/11)).
+- **Doc comment fix:** the `ALLOC_COUNT` doc comment is back on its item
+  ([#13](https://github.com/jpmlima/crowdgpt-rs/pull/13)).
+
+## 2026-12-22
+
+### Fixed
+
+- **CUDA start-up on newer GPUs**
+  ([#8](https://github.com/jpmlima/crowdgpt-rs/pull/8)).
+  - **The bug:** an NVRTC older than the GPU failed at start-up, as the
+    CUDA 12 NVRTC does on a GB10 (sm_121).
+  - **The fix:** kernels are now compiled for the device's architecture, or
+    for the newest one below it that NVRTC supports.
+  - **When nothing fits** (CUDA 13 NVRTC on Pascal), the client says so.
+- **v1.7 benchmark and Hugging Face fallback**
+  ([#4](https://github.com/jpmlima/crowdgpt-rs/pull/4)).
+  - **`--dtype`:** the benchmark resolves it like the client does.
+  - **Zero arguments:** it rejects zero steps, accumulation, batch or
+    sequence length.
+  - **MSRV:** raised to 1.88.
+  - **Failed download:** a v1.7 task whose Hugging Face download fails is
+    released instead of streaming the weights from the coordinator.
+- **The Metal backend compiles on macOS**, by twof
+  ([#1](https://github.com/jpmlima/crowdgpt-rs/pull/1)).
+
+### Performance
+
+- **CUDA kernel work** ([#7](https://github.com/jpmlima/crowdgpt-rs/pull/7)).
+  - **In-place fp32 GEMM autotuner:** 772.8 → 920.6 tok/s (+19%) at
+    batch 2.
+  - **DeltaNet backward:** coalesced kernels.
+  - **Uninitialised scratch:** 14.8 → 0.9 GB of memset per micro-step.
+  - **RMSNorm and L2-norm:** warp-per-row kernels, 2.8–3.8× faster.
+  - **Attention keep:** the attention output is kept for the backward:
+    974 → 1035 tok/s.
+- **v1.7 about 21% faster:** 562 → 681 tok/s (commit 4e420ed).
+  - **Batched DeltaNet path:** per block, the core forward went 23 → 9.5 ms
+    and the backward 71 → 32.5 ms.
+  - **CUDA caching block allocator:** freed blocks are kept for reuse,
+    because each `cuMemFree` synchronizes the device.
+
+### Added
+
+- **Native bf16 GEMMs on CUDA**
+  ([#6](https://github.com/jpmlima/crowdgpt-rs/pull/6)).
+  - **What:** bf16 linear layers and LM head on cuBLAS bf16 GEMMs, using
+    tensor cores on compute capability 8.0 and newer.
+  - **Start-up check:** with a fallback to the fp32 emulation.
+- **Profiling and debug switches**
+  ([#7](https://github.com/jpmlima/crowdgpt-rs/pull/7)):
+  - `CROWDGPT_KPROF` gives GPU time per kernel;
+  - `CROWDGPT_POISON_ALLOC` catches reads of uninitialised scratch;
+  - `CROWDGPT_GEMM_TUNE` controls the autotuner.
+- **v1.7 benchmark JSON and CI**
+  ([#5](https://github.com/jpmlima/crowdgpt-rs/pull/5)).
+  - **JSON shape:** `ng-throughput-1`, with `peakReservedGb` measured on
+    CUDA.
+  - **Headers:** the client sends tokens per second per precision.
+  - **CI:** fmt, clippy, tests, an MSRV check and a macOS build.
+- **Crowd-v1.7 training**
+  ([#2](https://github.com/jpmlima/crowdgpt-rs/pull/2)).
+  - **Model:** looped DeltaNet/GQA, engram, MTP head and SPK3 deltas.
+  - **Checked against PyTorch:** all 285 parameter gradients agree within
+    1e-3.
+
+## 2026-12-21
+
+- **First release:** Rust + CUDA port of the CrowdGPT volunteer client.
+- **ROCm and Metal backends** behind a common device layer, in fp32 or bf16
+  autocast parity.
+- **Host optimizer step:** 2.7 → 1.7 s.
+- **Smaller changes:**
+  - the password is hidden at the login and register prompts;
+  - weight lock files are pruned;
+  - advanced environment variables are documented;
+  - clippy is clean.
