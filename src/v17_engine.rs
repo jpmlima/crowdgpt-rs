@@ -1150,6 +1150,7 @@ pub(crate) fn gqa_block_forward(
     o_keep: Option<&Buf>,
     act: Option<&ActKeep>,
 ) -> Result<()> {
+    let fr = fused_round(dev, bf16);
     let nt = b * t;
     let d = cfg.dim;
     let nh = cfg.n_heads;
@@ -1313,9 +1314,9 @@ pub(crate) fn gqa_block_forward(
         &sc.tmp_w,
         bf16,
         true,
-        true,
+        !fr,
     )?;
-    k_add_inplace(dev, &x1, x_in, nt * d)?;
+    residual_add(dev, &x1, x_in, nt * d, fr)?;
     k_rmsnorm_fwd(
         dev,
         &sc.ln_b,
@@ -1342,7 +1343,7 @@ pub(crate) fn gqa_block_forward(
         &sc.tmp_w,
         bf16,
         bf16,
-        true,
+        !fr,
     )?;
     linear_fwd(
         dev,
@@ -1356,10 +1357,10 @@ pub(crate) fn gqa_block_forward(
         &sc.tmp_w,
         bf16,
         bf16,
-        true,
+        !fr,
     )?;
     drop(ln_b_copy);
-    swiglu_fwd(dev, &sc.z, &u1, &u2, nt * cfg.mlp_hidden, bf16)?;
+    swiglu_fwd(dev, &sc.z, &u1, &u2, nt * cfg.mlp_hidden, bf16, fr)?;
     linear_fwd(
         dev,
         &sc.z,
@@ -1372,9 +1373,9 @@ pub(crate) fn gqa_block_forward(
         &sc.tmp_w,
         bf16,
         true,
-        true,
+        !fr,
     )?;
-    k_add_inplace(dev, x_out, &x1, nt * d)?;
+    residual_add(dev, x_out, &x1, nt * d, fr)?;
     Ok(())
 }
 
@@ -1406,6 +1407,9 @@ pub(crate) fn k_vres_mix_fwd_kernel(
     )
 }
 
+/// `out = silu(w1) * w2`. `rnd`: bf16 autocast rounding; `rin`: `w1` and
+/// `w2` are unrounded outputs of bf16 GEMMs, rounded here on read (see
+/// [`fused_round`]).
 pub(crate) fn swiglu_fwd(
     dev: &Device,
     out: &Buf,
@@ -1413,6 +1417,7 @@ pub(crate) fn swiglu_fwd(
     w2: &Buf,
     n: usize,
     rnd: bool,
+    rin: bool,
 ) -> Result<()> {
     dev.launch(
         "k_swiglu_fwd",
@@ -1423,11 +1428,14 @@ pub(crate) fn swiglu_fwd(
             Arg::buf(w1),
             Arg::buf(w2),
             Arg::I64(n as i64),
-            i32a(rnd as i32),
+            i32a(rnd as i32 | (rin as i32) << 1),
         ],
     )
 }
 
+/// SwiGLU backward, in place: `w1` and `w2` become their gradients. `rin`
+/// as in [`swiglu_fwd`]; `rda`: `da` is unrounded and rounded on read.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn swiglu_bwd(
     dev: &Device,
     w1: &Buf,
@@ -1435,6 +1443,8 @@ pub(crate) fn swiglu_bwd(
     da: &Buf,
     n: usize,
     rnd: bool,
+    rin: bool,
+    rda: bool,
 ) -> Result<()> {
     dev.launch(
         "k_swiglu_bwd",
@@ -1445,8 +1455,31 @@ pub(crate) fn swiglu_bwd(
             Arg::buf(w2),
             Arg::buf(da),
             Arg::I64(n as i64),
-            i32a(rnd as i32),
+            i32a(rnd as i32 | (rin as i32) << 1 | (rda as i32) << 2),
         ],
+    )
+}
+
+/// bf16: whether the MLP gate/up outputs and the two residual projections of
+/// a block (attention or DeltaNet output, MLP down) stay unrounded in memory
+/// and are rounded where they are read (SwiGLU, the residual add), instead
+/// of in a separate pass. The values are the same. Only the CUDA and ROCm
+/// kernels do this (they have `k_round_add_bf16`).
+pub(crate) fn fused_round(dev: &Device, bf16: bool) -> bool {
+    bf16 && dev.has_kernel("k_round_add_bf16")
+}
+
+/// Residual add `x += r`. With `fused` (see [`fused_round`]), `x` holds the
+/// unrounded output of a bf16 GEMM and becomes `bf16(x) + r`.
+pub(crate) fn residual_add(dev: &Device, x: &Buf, r: &Buf, n: usize, fused: bool) -> Result<()> {
+    if !fused {
+        return k_add_inplace(dev, x, r, n);
+    }
+    dev.launch(
+        "k_round_add_bf16",
+        (grid_for(n), 1, 1),
+        (256, 1, 1),
+        &[Arg::buf(x), Arg::buf(r), Arg::I64(n as i64)],
     )
 }
 
@@ -2302,6 +2335,7 @@ fn deltanet_block_forward(
     loop_idx: i32,
     act: Option<&ActKeep>,
 ) -> Result<()> {
+    let fr = fused_round(dev, bf16);
     let nt = b * t;
     let d = cfg.dim;
     let qd = cfg.q_dim();
@@ -2477,9 +2511,9 @@ fn deltanet_block_forward(
         &sc.tmp_w,
         bf16,
         true,
-        true,
+        !fr,
     )?;
-    k_add_inplace(dev, &proj_out, x_in, nt * d)?;
+    residual_add(dev, &proj_out, x_in, nt * d, fr)?;
     // MLP: norm2(FiLM) -> swiglu -> residual
     let film_m = if loop_idx >= 0 && bo.has_film {
         let p = bo.loop_film_mlp.unwrap();
@@ -2516,7 +2550,7 @@ fn deltanet_block_forward(
         &sc.tmp_w,
         bf16,
         true,
-        true,
+        !fr,
     )?;
     linear_fwd(
         dev,
@@ -2530,10 +2564,10 @@ fn deltanet_block_forward(
         &sc.tmp_w,
         bf16,
         true,
-        true,
+        !fr,
     )?;
     drop(ln_b_copy);
-    swiglu_fwd(dev, &sc.z, &u1, &u2, nt * cfg.mlp_hidden, bf16)?;
+    swiglu_fwd(dev, &sc.z, &u1, &u2, nt * cfg.mlp_hidden, bf16, fr)?;
     linear_fwd(
         dev,
         &sc.z,
@@ -2546,9 +2580,9 @@ fn deltanet_block_forward(
         &sc.tmp_w,
         bf16,
         true,
-        true,
+        !fr,
     )?;
-    k_add_inplace(dev, x_out, &proj_out, nt * d)?;
+    residual_add(dev, x_out, &proj_out, nt * d, fr)?;
     // The block output must also be stored for backward recompute; the forward
     // intermediates (alpha_flat, beta_flat, v_flat, g_flat, tmp_hm) are recomputed
     // in backward, so save `out_flat`? It's recomputed too. Nothing else to keep.
@@ -2587,6 +2621,7 @@ fn gqa_block_backward(
     o_keep: Option<&Buf>,
     act: Option<&ActKeep>,
 ) -> Result<()> {
+    let fr = fused_round(dev, bf16);
     let nt = b * t;
     let d = cfg.dim;
     let nh = cfg.n_heads;
@@ -2771,9 +2806,9 @@ fn gqa_block_backward(
                 &sc.tmp_w,
                 bf16,
                 true,
-                true,
+                !fr,
             )?;
-            k_add_inplace(dev, &sc.x1, x_in, nt * d)?;
+            residual_add(dev, &sc.x1, x_in, nt * d, fr)?;
             sc.x1.clone()
         }
     };
@@ -2806,7 +2841,7 @@ fn gqa_block_backward(
                 &sc.tmp_w,
                 bf16,
                 bf16,
-                true,
+                !fr,
             )?;
             linear_fwd(
                 dev,
@@ -2820,13 +2855,13 @@ fn gqa_block_backward(
                 &sc.tmp_w,
                 bf16,
                 bf16,
-                true,
+                !fr,
             )?;
             drop(ln_b_copy);
             (sc.u1.clone(), sc.u2.clone())
         }
     };
-    swiglu_fwd(dev, &sc.z, &u1, &u2, nt * cfg.mlp_hidden, bf16)?;
+    swiglu_fwd(dev, &sc.z, &u1, &u2, nt * cfg.mlp_hidden, bf16, fr)?;
     // dW_down and dZ
     // dZ overwrites z in place: linear_bwd reads x for dW before writing dx.
     linear_bwd(
@@ -2847,7 +2882,7 @@ fn gqa_block_backward(
         true,
         true,
     )?;
-    swiglu_bwd(dev, &u1, &u2, &sc.z, nt * cfg.mlp_hidden, bf16)?;
+    swiglu_bwd(dev, &u1, &u2, &sc.z, nt * cfg.mlp_hidden, bf16, fr, false)?;
     // gate/up backward accumulate dx into sc.dx2
     k_zero(dev, &sc.dx2, nt * d)?;
     let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
@@ -3220,6 +3255,7 @@ fn deltanet_block_backward(
     film_m_g: Option<&Buf>,
     act: Option<&ActKeep>,
 ) -> Result<()> {
+    let fr = fused_round(dev, bf16);
     let nt = b * t;
     let d = cfg.dim;
     let qd = cfg.q_dim();
@@ -3384,9 +3420,9 @@ fn deltanet_block_backward(
                 &sc.tmp_w,
                 bf16,
                 true,
-                true,
+                !fr,
             )?;
-            k_add_inplace(dev, &proj_out, x_in, nt * d)?; // proj_out now x1
+            residual_add(dev, &proj_out, x_in, nt * d, fr)?; // proj_out now x1
             proj_out
         }
     };
@@ -3421,7 +3457,7 @@ fn deltanet_block_backward(
                 &sc.tmp_w,
                 bf16,
                 bf16,
-                true,
+                !fr,
             )?;
             linear_fwd(
                 dev,
@@ -3435,13 +3471,13 @@ fn deltanet_block_backward(
                 &sc.tmp_w,
                 bf16,
                 bf16,
-                true,
+                !fr,
             )?;
             drop(ln_b_copy);
             (sc.u1.clone(), sc.u2.clone())
         }
     };
-    swiglu_fwd(dev, &sc.z, &u1, &u2, nt * mlp, bf16)?;
+    swiglu_fwd(dev, &sc.z, &u1, &u2, nt * mlp, bf16, fr)?;
     // dZ overwrites z in place: linear_bwd reads x for dW before writing dx.
     linear_bwd(
         dev,
@@ -3461,7 +3497,7 @@ fn deltanet_block_backward(
         true,
         true,
     )?;
-    swiglu_bwd(dev, &u1, &u2, &sc.z, nt * mlp, bf16)?;
+    swiglu_bwd(dev, &u1, &u2, &sc.z, nt * mlp, bf16, fr, false)?;
     k_zero(dev, &sc.dx2, nt * d)?;
     let ln_b_copy = bf16_operand(dev, bf16, &sc.ln_b, nt * d)?;
     linear_bwd(
