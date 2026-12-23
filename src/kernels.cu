@@ -305,6 +305,30 @@ extern "C" __global__ void k_add_round_bf16(float* dst, const float* src, long l
     }
 }
 
+// dst = bf16_rne(dst) + src: a residual add whose addend `dst` is the fp32
+// output of a bf16 GEMM, rounded here instead of in a separate pass.
+extern "C" __global__ void k_round_add_bf16(float* dst, const float* src, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    if (aligned16(dst) && aligned16(src)) {
+        long long nv = n >> 2;
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        for (long long v = i; v < nv; v += stride) {
+            float4 x = bf16_rne4(d4[v]), y = s4[v];
+            x.x += y.x; x.y += y.y; x.z += y.z; x.w += y.w;
+            d4[v] = x;
+        }
+        long long tail = n - (nv << 2);
+        if (i < tail) {
+            long long j = (nv << 2) + i;
+            dst[j] = bf16_rne(dst[j]) + src[j];
+        }
+    } else {
+        for (long long j = i; j < n; j += stride) dst[j] = bf16_rne(dst[j]) + src[j];
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Embedding
 // ---------------------------------------------------------------------------
@@ -690,9 +714,12 @@ extern "C" __global__ void k_softmax_causal_bwd(float* dp, const float* p, int B
 // ---------------------------------------------------------------------------
 // SwiGLU (bf16 flag reproduces autocast's rounded silu/mul)
 // ---------------------------------------------------------------------------
+// `bf16` bit 0: bf16 autocast rounding of the intermediate and the output;
+// bit 1: also round the inputs w1, w2 (fp32 outputs of bf16 GEMMs) on read.
 extern "C" __global__ void k_swiglu_fwd(float* out, const float* w1, const float* w2, long long n, int bf16) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
+    const bool rin = (bf16 & 2) != 0;
     if (aligned16(out) && aligned16(w1) && aligned16(w2)) {
         long long nv = n >> 2;
         float4* o4 = reinterpret_cast<float4*>(out);
@@ -700,6 +727,7 @@ extern "C" __global__ void k_swiglu_fwd(float* out, const float* w1, const float
         const float4* b4 = reinterpret_cast<const float4*>(w2);
         for (long long v = i; v < nv; v += stride) {
             float4 a = a4[v], b = b4[v], r;
+            if (rin) { a = bf16_rne4(a); b = bf16_rne4(b); }
             float s0 = a.x / (1.f + expf(-a.x));
             float s1 = a.y / (1.f + expf(-a.y));
             float s2 = a.z / (1.f + expf(-a.z));
@@ -717,23 +745,28 @@ extern "C" __global__ void k_swiglu_fwd(float* out, const float* w1, const float
         long long tail = n - (nv << 2);
         if (i < tail) {
             long long j = (nv << 2) + i;
-            float a = w1[j];
+            float a = rin ? bf16_rne(w1[j]) : w1[j];
+            float b = rin ? bf16_rne(w2[j]) : w2[j];
             float s = a / (1.f + expf(-a));
-            if (bf16) { s = bf16_rne(s); out[j] = bf16_rne(s * w2[j]); }
-            else out[j] = s * w2[j];
+            if (bf16) { s = bf16_rne(s); out[j] = bf16_rne(s * b); }
+            else out[j] = s * b;
         }
     } else {
         for (long long j = i; j < n; j += stride) {
-            float a = w1[j];
+            float a = rin ? bf16_rne(w1[j]) : w1[j];
+            float b = rin ? bf16_rne(w2[j]) : w2[j];
             float s = a / (1.f + expf(-a));
-            if (bf16) { s = bf16_rne(s); out[j] = bf16_rne(s * w2[j]); }
-            else out[j] = s * w2[j];
+            if (bf16) { s = bf16_rne(s); out[j] = bf16_rne(s * b); }
+            else out[j] = s * b;
         }
     }
 }
+// `bf16` bit 0: bf16 autocast rounding; bit 1: round the inputs w1, w2 on
+// read; bit 2: round the output gradient `da` on read.
 extern "C" __global__ void k_swiglu_bwd(float* w1_io, float* w2_io, const float* da, long long n, int bf16) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
+    const bool rin = (bf16 & 2) != 0, rda = (bf16 & 4) != 0;
     if (aligned16(w1_io) && aligned16(w2_io) && aligned16(da)) {
         long long nv = n >> 2;
         float4* x4 = reinterpret_cast<float4*>(w1_io);
@@ -741,6 +774,8 @@ extern "C" __global__ void k_swiglu_bwd(float* w1_io, float* w2_io, const float*
         const float4* g4 = reinterpret_cast<const float4*>(da);
         for (long long v = i; v < nv; v += stride) {
             float4 x = x4[v], y = y4[v], g = g4[v], rx, ry;
+            if (rin) { x = bf16_rne4(x); y = bf16_rne4(y); }
+            if (rda) g = bf16_rne4(g);
             float sig, s, ds;
             sig = 1.f / (1.f + expf(-x.x)); s = x.x * sig; ds = sig * (1.f + x.x * (1.f - sig));
             if (bf16) { float sb = bf16_rne(s); rx.x = bf16_rne(g.x * y.x * ds); ry.x = bf16_rne(g.x * sb); }
@@ -760,6 +795,8 @@ extern "C" __global__ void k_swiglu_bwd(float* w1_io, float* w2_io, const float*
         if (i < tail) {
             long long j = (nv << 2) + i;
             float x = w1_io[j], y = w2_io[j], g = da[j];
+            if (rin) { x = bf16_rne(x); y = bf16_rne(y); }
+            if (rda) g = bf16_rne(g);
             float sig = 1.f / (1.f + expf(-x));
             float s = x * sig;
             float ds = sig * (1.f + x * (1.f - sig));
@@ -775,6 +812,8 @@ extern "C" __global__ void k_swiglu_bwd(float* w1_io, float* w2_io, const float*
     } else {
         for (long long j = i; j < n; j += stride) {
             float x = w1_io[j], y = w2_io[j], g = da[j];
+            if (rin) { x = bf16_rne(x); y = bf16_rne(y); }
+            if (rda) g = bf16_rne(g);
             float sig = 1.f / (1.f + expf(-x));
             float s = x * sig;
             float ds = sig * (1.f + x * (1.f - sig));

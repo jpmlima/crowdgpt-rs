@@ -10,11 +10,25 @@ Add a line under **Unreleased** with each pull request.
 
 ## Unreleased
 
+### Performance
+
+- **v1.7 bf16 rounds fewer tensors in separate passes**
+  ([#16](https://github.com/jpmlima/crowdgpt-rs/pull/16)).
+  - **What changed:** the MLP gate and up outputs are rounded by SwiGLU
+    when it reads them, in the forward and the backward. The block's
+    attention or DeltaNet output projection and its MLP down projection
+    are rounded by the residual add (new kernel `k_round_add_bf16`).
+  - **Values:** unchanged. Gradients match within atomic noise, emulated
+    and native.
+  - **Scope:** CUDA and ROCm bf16 only; fp32 and Metal are unchanged.
+  - **Results** (emulated bf16, batch 2): `k_bf16_round` 76.7 → 23.1 ms per
+    micro-step; about 985 → 1011 tok/s.
+
 ### Documentation
 
 - **CHANGELOG and README update**
   ([#15](https://github.com/jpmlima/crowdgpt-rs/pull/15)).
-  - **CHANGELOG.md:** new, with the history above.
+  - **CHANGELOG.md:** new, with the history below.
   - **README memory section:** describes the v1.7 memory planning.
   - **Switch table:** adds the 9 switches it was missing.
   - **Requirements:** adds the GB10 (sm_121) and the NVRTC architecture

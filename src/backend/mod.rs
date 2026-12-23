@@ -154,6 +154,7 @@ pub const EXTRA_KERNEL_NAMES: &[&str] = &[
     "k_rmsnorm_bwd_dx_wr",
     "k_l2norm_fwd_wr",
     "k_l2norm_bwd_dx_wr",
+    "k_round_add_bf16",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
