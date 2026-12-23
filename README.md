@@ -14,6 +14,9 @@ The binary has two modes:
 - **`--bench`**: local training-step throughput benchmark (`ng-throughput-1`),
   for v1.6 or, with `--v17`, for v1.7.
 
+[CHANGELOG.md](./CHANGELOG.md) lists what has changed, with the speed-ups
+each change measured.
+
 ## Backends and precision
 
 | Backend | Detection | Runtime compiler | BLAS | Default precision | `X-Client-Backend` |
@@ -91,6 +94,53 @@ with peers on your hardware before enabling it in a shared pool.
 Run the ROCm checks on an idle GPU with
 `CROWDGPT_BACKEND=rocm CROWDGPT_BF16_GEMM=native CROWDGPT_BF16_ATTN=1 cargo test --release bf16 -- --ignored --test-threads=1`.
 
+## Memory and speed (v1.7)
+
+The backward recomputes each block's forward from its checkpoint. After the
+first micro-step, the v1.7 engine uses the memory left over to keep tensors
+that spare that work, in this order:
+
+1. **Attention output of the GQA layers.** The backward then does not
+   recompute the attention. Each layer costs 24 MiB at batch 2 × 2048.
+2. **bf16 copies of the weight matrices**, on the native bf16 path only.
+   The GEMMs then read the weights without converting them. The copies take
+   about 1.3 GB.
+3. **Block activations**: the q/k/v projections (DeltaNet: q/k/v/g/α/β), the
+   attention output projection, and the MLP gate and up projections. The
+   backward then skips the GEMMs of its recompute. This costs about 205 MiB
+   per GQA block and 270 MiB per DeltaNet block at batch 2 × 2048.
+
+On CUDA, the budget for these is:
+
+- free memory, plus the blocks cached by the allocator;
+- less the peak scratch that the first micro-step needed;
+- less `CROWDGPT_ATTN_KEEP_MARGIN_MB` (256 MiB).
+
+Other backends use the driver's free memory less the margin. On memory
+shared with the host (integrated GPUs, Apple silicon), the budget also
+leaves room for the optimizer state. `--vram-gb` caps the total.
+`CROWDGPT_ATTN_KEEP_LOG=1` prints the decisions:
+
+```
+attention kept for 16 of 16 GQA layers (384 MiB)
+activations kept for 6 of 28 blocks (1176 MiB)
+```
+
+On a GTX 1080 Ti (11 GB), fp32 at batch 2 × 2048 keeps every attention
+layer and 5–6 blocks, and batch 1 keeps all 28 blocks. Keeping changes
+speed only. Gradients match the recompute path within the run-to-run noise
+of atomic adds. `CROWDGPT_ATTN_KEEP=0` and `CROWDGPT_ACT_KEEP=0` turn the
+keeps off.
+
+Profiling tools:
+
+- `CROWDGPT_KPROF=1` (CUDA) prints the GPU time per kernel and GEMM shape,
+  for the micro-step and for the window end;
+- `CROWDGPT_V17_PROF=1` prints the time per phase;
+- the v1.7 benchmark prints allocations, cache misses and blocks freed per
+  micro-step. Misses and frees should be close to 0 once the cache has warmed
+  up.
+
 ## Testing and build
 
 ```bash
@@ -114,11 +164,18 @@ framework ships with the OS.
 
 ## Requirements
 
-- NVIDIA: GPU compute capability 5.0 or newer; kernels are compiled at start-up
-  by NVRTC for the detected card, so the NVRTC library must know that
-  architecture. Run on Pascal (sm_61) through Blackwell (sm_120). About
-  6–7 GB free VRAM for v1.6 at bs 2 × seq 2048; v1.7 needs more (its weights
-  alone are ~2.6 GB in fp32), see `peakReservedGb` in the benchmark JSON.
+- NVIDIA: GPU compute capability 5.0 or newer. NVRTC compiles the kernels at
+  start-up for the card's architecture. When NVRTC is older than the card,
+  it compiles for the newest architecture it knows below it, and the driver
+  compiles that PTX for the GPU. Users run it on cards from Pascal (sm_61)
+  to Blackwell (sm_120) and the GB10 (sm_121). CUDA 13's NVRTC no longer
+  targets Pascal: use the CUDA 12 libraries from the CrowdGPT venv on those
+  cards.
+- VRAM: about 6–7 GB free for v1.6 at batch 2 × seq 2048. v1.7 needs more:
+  its weights alone are about 2.6 GB in fp32, and at batch 2 × 2048 it peaks
+  at about 9.3 GB in fp32 before keeping anything (see
+  [Memory and speed](#memory-and-speed-v17) and `peakReservedGb` in the
+  benchmark JSON).
 - AMD: ROCm 6 or 7 with HIP, hipBLAS and hipRTC (`libamdhip64`,
   `libhipblas`, `libhiprtc`). The kernels are compiled by hipRTC for the
   device's gfx target.
@@ -195,7 +252,16 @@ anything but `0`, `false`, `no`, `off` or empty:
 | `CROWDGPT_BF16_GEMM` | CUDA bf16 mode: `native` (or `1`/`true`/`yes`/`on`) forces cuBLAS bf16 GEMMs, `emulate` (or `0`/`false`/`no`/`off`) the fp32 emulation; default native on compute capability 8.0+ (see [bf16 mode](#bf16-mode)) |
 | `CROWDGPT_BF16_WEIGHT_COPY` | Native bf16, v1.7: on by default; `0` drops the bf16 copies of the weight matrices |
 | `CROWDGPT_BF16_COPIES` | Native bf16: on by default; `0` turns off every bf16 operand copy |
+| `CROWDGPT_BF16_ATTN` | ROCm, v1.7: opt-in native bf16 batched GEMMs for grouped-query attention (see [bf16 mode](#bf16-mode)) |
+| `CROWDGPT_ATTN_KEEP` | v1.7: `0` turns off keeping the attention outputs; `all` keeps every GQA layer regardless of memory (see [Memory and speed](#memory-and-speed-v17)) |
+| `CROWDGPT_ACT_KEEP` | v1.7: `0` turns off keeping block activations; `all` keeps every block regardless of memory |
+| `CROWDGPT_ATTN_KEEP_MARGIN_MB` | v1.7: memory in MiB that the keeps and the bf16 weight copies leave free (default 256) |
+| `CROWDGPT_ATTN_KEEP_LOG` | v1.7: print how many layers, blocks and bf16 weight matrices were kept |
 | `CROWDGPT_NO_ALLOC_CACHE` | CUDA: free device memory immediately instead of caching freed blocks |
+| `CROWDGPT_GEMM_TUNE` | CUDA: `0` turns off the fp32 GEMM autotuner. Its choices are timed, so runs can differ in the last bits; turn it off for bit-for-bit comparisons |
+| `CROWDGPT_GEMM_TUNE_LOG` | CUDA: print the autotuner's decisions |
+| `CROWDGPT_KPROF` | CUDA: GPU time per kernel, GEMM shape, copy and memset, printed by the benchmarks; `2` also splits kernels by grid and block size |
+| `CROWDGPT_POISON_ALLOC` | Fill scratch buffers that skip zeroing with NaN, to catch a read before the write |
 | `CROWDGPT_TRACE_ALLOC` / `CROWDGPT_TRACE_ALLOC_ALL` | Log device allocations of 1 MiB and more / all of them |
 | `CROWDGPT_V17_PROF` | v1.7: print per-phase times (syncs the device at each phase) |
 | `CROWDGPT_V17_DEBUG` | v1.7: extra diagnostics on stderr |
@@ -226,7 +292,9 @@ By default it picks the newest `model__*.safetensors` and
 - `--x-file FILE --y-file FILE`: raw little-endian i32 `batch*seq` tokens for
   reproducible verification against a reference
 - `--debug`: backend, precision, timings, loss and gradient norm on stderr
-- `--grad-report`: per-parameter dense gradient norms after the first warm-up step
+- `--grad-report`: per-parameter dense gradient norms after the first warm-up
+  step. With `--v17`, `CROWDGPT_GRAD_REPORT_STEP=N` reports after warm-up
+  micro-step N instead, with the gradients summed over micro-steps 0 to N.
 - `--v17`: benchmark Crowd-v1.7 (blobs are picked by size, so v1.6 and v1.7
   blobs can share the directory)
 - `--ref-json FILE` (with `--v17`): compare one micro-step against a PyTorch
@@ -237,13 +305,18 @@ records `backend`, `device`, `cuda`/`hip` version (the loaded cuBLAS/HIP
 library), `weightDtype`, `throughput.autocast` and `throughput.peakReservedGb`
 (measured allocator high-water mark on CUDA, an estimate elsewhere). The v1.7
 document has the same shape plus `throughput.gradNorm`, `throughput.finite`,
-allocations per micro-step and `config.deltanetPath`.
+allocations per micro-step and `config.deltanetPath`. The v1.7 benchmark
+also prints, on stderr, the allocator cache misses and blocks freed per
+micro-step.
 
 ## Architecture
 
 - `src/backend/`: `Device` / `Buf` / `Arg` abstraction and the CUDA, ROCm and
   Metal implementations. Kernels live in `src/kernels.cu` (compiled by NVRTC or
-  hipRTC) and `src/kernels.metal` (Metal Shading Language).
+  hipRTC) and `src/kernels.metal` (Metal Shading Language). The CUDA backend
+  also has the caching block allocator, the fp32 GEMM autotuner, the kernel
+  profiler and the bf16 operand copies. `src/backend/rocm/bf16.rs` holds the
+  ROCm native bf16 GEMMs.
 - `src/engine.rs`: Crowd-v1.6 training step (embedding + engram, 24 transformer
   blocks with RoPE/GQA/chunked causal attention/SwiGLU, activation
   checkpointing, fused chunked cross-entropy head, fp32/bf16 modes, dense
