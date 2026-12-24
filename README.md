@@ -1,5 +1,9 @@
 # crowdgpt-rs
 
+> This repository is archived. crowdgpt-rs now lives in the main CrowdGPT repository, in
+> [crowdgpt_rs/](https://github.com/Vxtzq/CrowdGPT/tree/main/crowdgpt_rs), where CI builds it and the signed
+> client releases ship it. Please open issues and pull requests there.
+
 GPU client for the **CrowdGPT** volunteer network (a port of the Python client,
 which it identifies as `X-Client-Version: 4.45`). It trains both the
 **Crowd-v1.6** and the **Crowd-v1.7** models, whichever the coordinator's task
